@@ -4,9 +4,9 @@ go 1.27.0
 
 require (
 	github.com/coder/websocket v1.8.17
-	github.com/dracory/entitystore v1.27.4
-	github.com/dracory/nodebase v0.27.0
-	github.com/dracory/nodestore v0.27.0
+	github.com/dracory/entitystore v1.28.1
+	github.com/dracory/nodebase v0.28.0
+	github.com/dracory/nodestore v0.28.0
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/emersion/go-imap v1.2.1
 	github.com/go-sql-driver/mysql v1.11.0
@@ -26,8 +26,8 @@ require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/cbroglie/mustache v1.4.2 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/dlclark/regexp2/v2 v2.18.0 // indirect
-	github.com/dop251/goja v0.0.0-20261227223636-5aa26726fbbb // indirect
+	github.com/dlclark/regexp2/v2 v2.19.0 // indirect
+	github.com/dop251/goja v0.0.0-20261229123615-bc4beeab621b // indirect
 	github.com/dracory/dataobject v1.8.1 // indirect
 	github.com/dracory/llm v1.10.0 // indirect
 	github.com/dracory/neat v0.64.0 // indirect
@@ -42,7 +42,7 @@ require (
 	github.com/go-sourcemap/sourcemap v2.1.4+incompatible // indirect
 	github.com/goccy/go-json v0.12.0 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
-	github.com/google/pprof v0.0.0-20261226191747-6a9d7e0fa8d5 // indirect
+	github.com/google/pprof v0.0.0-20261229172543-bc282936bd86 // indirect
 	github.com/google/s2a-go v0.1.11 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.26 // indirect
