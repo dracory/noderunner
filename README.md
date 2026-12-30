@@ -33,6 +33,22 @@ stops workflows, entirely over `nodestore` interfaces.
 - Durable by default: every hop persists to the shared store, so any
   runner attached to the same database can claim undelivered work;
   deployed workflows re-activate on restart and drain durable inboxes.
+- Request-scoped (ephemeral) traversals: request-style triggers
+  (httpTrigger today; the mechanism is trigger-agnostic) stamp their
+  payload via `nodebase.StampEphemeralTraversal`. The engine latches
+  the scope per traversal — on the traversal context AND re-stamped on
+  every offered clone — so it survives nodes that rebuild their output
+  message. Inside an ephemeral traversal only durable-default node
+  types (queue, checkpoint, delay, wait, db, exec, file, fsOut,
+  mailOut, mqttOut, notify, tcpOut, udpOut, websocketOut — see
+  `nodebase.TypeDurableDefault`) still persist their inbox hop; every
+  other hop stays memory-only. A paused workflow rejects ephemeral
+  deliveries fast (the HTTP client is gone) instead of queueing them.
+- Per-node durability override: node `data.durability` accepts
+  `inherit` (default), `durable`, `ephemeral` — resolved by
+  `nodebase.NodeInboxDurable`, surfaced in the editor modal through
+  the shared schema injection (`nodebase.WithDurabilitySchema`). An
+  explicit `ephemeral` on a durable-default type logs a warning.
 - Pending HTTP responses are tracked by message ID
   (`ResolveResponse` / `DiscardPending`); fire-and-forget injects must
   discard, and event-node messages must preserve the original msgId.

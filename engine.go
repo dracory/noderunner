@@ -96,6 +96,11 @@ type WorkflowEngine struct {
 	timerOps map[string][]runTimerOperation
 	// seq is the global event/message sequence counter
 	seq int64
+	// ephemeralWarned dedupes the "forced ephemeral on a durable-default
+	// node type" warning so it surfaces once per node per engine, not on
+	// every ephemeral traversal.
+	ephemeralWarnedMu sync.Mutex
+	ephemeralWarned   map[string]bool
 	// AllowExec gates the exec node's arbitrary command execution.
 	// Default off; enabled by the consuming application (wired in main).
 	AllowExec bool
@@ -273,6 +278,7 @@ func NewWorkflowEngine() *WorkflowEngine {
 		nodeFactories:      make(map[string]nodebase.NodeRegistration),
 		travelParked:       make(map[string]map[string][]string),
 		travelParkedLoaded: make(map[string]bool),
+		ephemeralWarned:    make(map[string]bool),
 	}
 }
 
@@ -1090,6 +1096,17 @@ func (e *WorkflowEngine) inject(workflowID, fromNodeID string, payload nodestore
 	}
 
 	if paused {
+		// Request-scoped traversals fail fast instead of entering the
+		// paused backlog: the HTTP client is already gone, so queued
+		// rows could never produce a response — the caller maps this
+		// error to a 503.
+		if traversalEphemeral(ctx, payload) {
+			pauseMu.Unlock()
+			e.DiscardPending(msgID)
+			err := fmt.Errorf("workflow %q is paused: request-scoped delivery rejected", workflowID)
+			e.EmitEvent(workflowID, fromNodeID, "", "warn", err.Error())
+			return "", nil, err
+		}
 		err := e.admitPausedDownstreamLocked(workflowID, fromNodeID, workflow, payload, ports)
 		pauseMu.Unlock()
 		if err != nil {
@@ -1173,6 +1190,10 @@ func (e *WorkflowEngine) DeliverSync(workflowID, fromNodeID string, payload node
 		payload.SetMetadata(map[string]interface{}{})
 	}
 	if paused {
+		if traversalEphemeral(ctx, payload) {
+			pauseMu.Unlock()
+			return fmt.Errorf("workflow %q is paused: request-scoped delivery rejected", workflowID)
+		}
 		err := e.admitPausedDownstreamLocked(workflowID, fromNodeID, workflow, payload, ports)
 		pauseMu.Unlock()
 		return err
@@ -1400,6 +1421,47 @@ func isActiveTraversalContext(ctx context.Context) bool {
 	return active
 }
 
+// traversalScopeContextKey carries the request-scoped (ephemeral)
+// durability scope of the traversal a context belongs to. It is set
+// once per traverse() and inherited by nested ExecuteDownstream calls
+// made with the traversal ctx, so the scope survives even when a node
+// rebuilds its output message and drops the payload metadata hint.
+type traversalScopeContextKey struct{}
+
+func contextWithTraversalScope(ctx context.Context, ephemeral bool) context.Context {
+	return context.WithValue(ctx, traversalScopeContextKey{}, ephemeral)
+}
+
+func traversalScopeEphemeral(ctx context.Context) bool {
+	ephemeral, _ := ctx.Value(traversalScopeContextKey{}).(bool)
+	return ephemeral
+}
+
+// traversalEphemeral resolves the effective scope for a traversal
+// seeded with payload: the context scope (inherited across nested
+// emissions) wins, then the payload's request-scoped hint.
+func traversalEphemeral(ctx context.Context, payload nodestore.MessageInterface) bool {
+	return traversalScopeEphemeral(ctx) || nodebase.PayloadEphemeralTraversal(payload)
+}
+
+// warnEphemeralOverride surfaces the deploy-validation warning for an
+// explicit "ephemeral" override on a node type whose inherit default is
+// durable — crash can silently lose that node's side-effecting work.
+// Emitted once per node per engine run via the workflow event log.
+func (e *WorkflowEngine) warnEphemeralOverride(workflowID string, node nodestore.NodeInterface) {
+	key := workflowID + "|" + node.GetID()
+	e.ephemeralWarnedMu.Lock()
+	if e.ephemeralWarned[key] {
+		e.ephemeralWarnedMu.Unlock()
+		return
+	}
+	e.ephemeralWarned[key] = true
+	e.ephemeralWarnedMu.Unlock()
+	e.EmitEvent(workflowID, node.GetID(), nodebase.NodeName(node), "warn",
+		fmt.Sprintf("node %q is type %q (durable by default) but durability is forced to ephemeral — a crash can lose this node's work",
+			nodebase.NodeName(node), node.GetType()))
+}
+
 // ExecuteDownstream performs an edge-aware breadth-first traversal of the
 // nodes downstream of fromNodeID. Each queued item carries its own payload
 // clone so fan-out branches do not share (and mutate) the same Data map.
@@ -1414,6 +1476,12 @@ func (e *WorkflowEngine) ExecuteDownstream(ctx context.Context, workflowID, from
 		paused := e.paused[workflowID]
 		e.runMu.Unlock()
 		if paused {
+			if traversalEphemeral(ctx, payload) {
+				pauseMu.Unlock()
+				e.EmitEvent(workflowID, fromNodeID, "", "warn",
+					fmt.Sprintf("workflow %q is paused: request-scoped delivery rejected", workflowID))
+				return
+			}
 			err := e.admitPausedDownstreamLocked(workflowID, fromNodeID, workflow, payload, ports)
 			pauseMu.Unlock()
 			if err != nil {
@@ -1431,6 +1499,12 @@ func (e *WorkflowEngine) ExecuteDownstream(ctx context.Context, workflowID, from
 // handoff persistence/traversal progress; ordinary node execution errors
 // are flow errors and stay on the error-port/catch path.
 func (e *WorkflowEngine) executeDownstream(ctx context.Context, workflowID, fromNodeID string, workflow nodestore.WorkflowInterface, payload nodestore.MessageInterface, ports []string, report *traversalReport) {
+	// Latch the request-scoped durability scope for this traversal:
+	// inherited from the caller's traversal context when this is a
+	// nested emission, otherwise read from the seed payload's hint
+	// (stamped by request-style triggers such as httpTrigger).
+	ctx = contextWithTraversalScope(ctx, traversalEphemeral(ctx, payload))
+
 	// The injected message is fully handled once this traversal ends —
 	// notify complete nodes scoped to the triggering node (Node-RED
 	// "complete" semantics). Guarded against self-recursion.
@@ -1561,6 +1635,13 @@ func (e *WorkflowEngine) traverse(ctx context.Context, workflowID string, workfl
 	// for nested downstream emissions is part of the same in-flight
 	// traversal and is therefore allowed to finish after a later pause.
 	ctx = contextWithActiveTraversal(ctx)
+	// Latch the request-scoped durability scope for the whole
+	// traversal. executeDownstream sets it from the seed payload's
+	// hint or an inherited parent scope; direct callers (durable
+	// requeue, paused-memory drain, run-location delivery) pass a
+	// scope-free ctx and stay fully durable.
+	ephemeral := traversalScopeEphemeral(ctx)
+	ctx = contextWithTraversalScope(ctx, ephemeral)
 	byID := make(map[string]nodestore.NodeInterface, len(workflow.GetNodes()))
 	for _, node := range workflow.GetNodes() {
 		byID[node.GetID()] = node
@@ -1591,7 +1672,7 @@ func (e *WorkflowEngine) traverse(ctx context.Context, workflowID string, workfl
 	// offers honor each node's configured capacity + overflow policy
 	// (see inbox.go). With no capacity configured the inbox is
 	// unbounded and ordering is identical to a plain FIFO.
-	inboxes := e.newInboxWithStore(workflowID, workflow, journalStore)
+	inboxes := e.newInboxWithStore(workflowID, workflow, journalStore, ephemeral)
 	defer inboxes.close()
 
 	// The step quota counts node EXECUTIONS, not messages — a
@@ -1628,6 +1709,14 @@ func (e *WorkflowEngine) traverse(ctx context.Context, workflowID string, workfl
 				p.SetMetadata(map[string]interface{}{})
 			}
 			p.GetMetadata()[stepCountMetaKey] = executions
+			// Re-stamp the request-scoped hint on every offered clone:
+			// nodes that rebuild their output message drop metadata,
+			// and emissions crossing into a fresh traversal (Emit,
+			// InjectMessage) can only inherit the scope through the
+			// payload — never through node code.
+			if ephemeral {
+				p.GetMetadata()[nodebase.EphemeralTraversalMetaKey] = true
+			}
 			// With the journal on, every persisted hop needs a stable
 			// envelope ID plus a logical traveller-instance ID before the
 			// arrive row is written.
