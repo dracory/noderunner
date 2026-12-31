@@ -87,9 +87,8 @@ type WorkflowEngine struct {
 	// an overlapping activation could register its stopper into the
 	// new run's list.
 	deployLocks map[string]*sync.Mutex
-	// timerWorkers owns the per-workflow durable due-timer scanners. They are
-	// deliberately independent of runCtx because a deployed workflow without
-	// long-lived stoppers remains deployed after activation clears runCtx.
+	// timerWorkers owns the per-workflow durable due-timer scanners. They use
+	// their own lifecycle context; StopWorkflow is the lifecycle boundary.
 	timerWorkers map[string]context.CancelFunc
 	// timerOps buffers node-requested timer mutations against the executing
 	// input envelope until the post-execution write-set opens.
@@ -709,27 +708,10 @@ func (e *WorkflowEngine) executeWorkflow(ctx context.Context, workflow nodestore
 		if activationErr != nil {
 			e.abandonRun(workflow.GetID(), ctx, gen)
 		}
-		e.runMu.Lock()
-		// Activation is done, but a workflow with long-lived resources
-		// (e.g. an httpTrigger listener) is still "running" — it stays
-		// alive until StopWorkflow shuts the stoppers down. Only clear
-		// the entries when they still belong to THIS run — a redeploy
-		// may have replaced them while this activation was in flight.
-		if len(e.stoppers[workflow.GetID()]) == 0 && e.runCtx[workflow.GetID()] == ctx && e.runGen[workflow.GetID()] == gen {
-			delete(e.running, workflow.GetID())
-			delete(e.runCtx, workflow.GetID())
-			// A flow without long-lived stoppers reaches its terminal
-			// stopped state when activation completes. Like an explicit
-			// stop, that transition clears the pause gate; durable rows
-			// themselves remain persisted for a future deploy.
-			if flow := e.flows[workflow.GetID()]; flow != nil {
-				flow.SetPaused(false)
-			}
-			delete(e.paused, workflow.GetID())
-			delete(e.pausedRowIDs, workflow.GetID())
-			delete(e.pausedMemory, workflow.GetID())
-		}
-		e.runMu.Unlock()
+		// Activation completing is not the end of the workflow lifecycle:
+		// a deployed flow remains running and traversable even when it owns
+		// no long-lived stoppers. StopWorkflow (or a superseding redeploy) is
+		// the lifecycle boundary and owns cancellation of runCtx.
 		activated <- activationErr
 		deployMu.Unlock()
 	}()
@@ -892,9 +874,9 @@ func (e *WorkflowEngine) executeWorkflow(ctx context.Context, workflow nodestore
 		}
 		e.signalQueues(workflow.GetID())
 	}
-	// Durable timers outlive activation and stopper-less runCtx entries. The
-	// scanner is therefore keyed to the deployed workflow lifecycle and is
-	// stopped only by StopWorkflow/abandoned activation.
+	// Durable timers outlive individual activation passes. The scanner is
+	// therefore keyed to the deployed workflow lifecycle and is stopped only
+	// by StopWorkflow/abandoned activation.
 	e.startRunTimerWorker(workflow.GetID())
 }
 

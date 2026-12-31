@@ -103,6 +103,35 @@ func TestPauseResumeInvalidTransitions(t *testing.T) {
 	requirePauseError(t, engine.ResumeWorkflow(workflowID), "not running")
 }
 
+func TestStopperlessWorkflowStaysRunningAfterActivation(t *testing.T) {
+	ctx := context.Background()
+	engine := NewEngine()
+	workflowID := "pause-stopperless"
+	workflow := nodestore.NewWorkflow(workflowID).SetID(workflowID).SetNodes([]nodestore.NodeInterface{
+		nodestore.NewNode("inj", "junction").SetData(map[string]interface{}{}),
+		nodestore.NewNode("dbg", "debug").SetData(map[string]interface{}{}),
+	}).SetEdges([]nodestore.EdgeInterface{
+		nodestore.NewEdge("e1", "inj", "dbg"),
+	})
+
+	if _, err := engine.DeployWorkflow(ctx, workflow, nil); err != nil {
+		t.Fatalf("deploy failed: %v", err)
+	}
+	defer func() { _ = engine.StopWorkflow(workflowID) }()
+	if status, _ := engine.GetWorkflowStatus(workflowID); status != "running" {
+		t.Fatalf("status after activation = %q, want running", status)
+	}
+	if err := engine.PauseWorkflow(workflowID); err != nil {
+		t.Fatalf("pause after activation failed: %v", err)
+	}
+	if err := engine.ResumeWorkflow(workflowID); err != nil {
+		t.Fatalf("resume after activation failed: %v", err)
+	}
+	if err := engine.StopWorkflow(workflowID); err != nil {
+		t.Fatalf("stop after activation failed: %v", err)
+	}
+}
+
 func TestPauseQueuesMemoryBacklogAndResumeDrainsIt(t *testing.T) {
 	ctx := context.Background()
 	engine := NewEngine()

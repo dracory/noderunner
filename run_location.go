@@ -73,9 +73,8 @@ func (e *WorkflowEngine) ApplyRunLocationOperation(ctx context.Context, req RunL
 	}
 
 	e.runMu.Lock()
-	// A deployed workflow is signaled by its registered flow, not by
-	// e.running: flows without long-lived stoppers complete activation
-	// and leave the running map while staying deployed and traversable.
+	// The registered flow is the traversable definition; e.running only
+	// owns lifecycle cancellation for that deployment.
 	workflow := e.flows[req.WorkflowID]
 	paused := e.paused[req.WorkflowID]
 	runCtx := e.runCtx[req.WorkflowID]
