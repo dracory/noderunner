@@ -153,16 +153,30 @@ func (e *WorkflowEngine) heartbeatTick() {
 
 	e.runMu.Lock()
 	ids := make([]string, 0, len(e.running))
-	generations := make(map[string]int64, len(e.running))
 	for id := range e.running {
 		ids = append(ids, id)
-		generations[id] = e.runGen[id]
 	}
 	e.runMu.Unlock()
 
 	lost := 0
 	for _, id := range ids {
+		// Renew while holding the same lifecycle lock as lease claim +
+		// registration. The generation and ownership observed by the renewal
+		// therefore belong to one run even when another workflow operation is
+		// slow. Release the lock before stopping so StopWorkflow keeps its
+		// pause-lock -> lifecycle-lock ordering.
+		lifecycleMu := e.lifecycleLock(id)
+		lifecycleMu.Lock()
+		e.runMu.Lock()
+		_, running := e.running[id]
+		generation := e.runGen[id]
+		e.runMu.Unlock()
+		if !running {
+			lifecycleMu.Unlock()
+			continue
+		}
 		ok, err := e.LeaseStore.RenewLease(id, runnerID, e.leaseTTL())
+		lifecycleMu.Unlock()
 		if err != nil {
 			e.EmitEvent(id, "", "", "warn", fmt.Sprintf("lease renewal failed: %v", err))
 			continue
@@ -174,7 +188,7 @@ func (e *WorkflowEngine) heartbeatTick() {
 			// redeploy registered while this stop was waiting, its fresh
 			// lease must not be released as collateral damage.
 			e.EmitEvent(id, "", "", "warn", "workflow lease lost — stopping local execution")
-			stopped, _ := e.stopWorkflow(id, generations[id], true)
+			stopped, _ := e.stopWorkflow(id, generation, true)
 			if stopped {
 				lost++
 			}

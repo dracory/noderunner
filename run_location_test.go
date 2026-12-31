@@ -447,9 +447,12 @@ func TestLeaseLossStopIgnoresNewerRedeployGeneration(t *testing.T) {
 		t.Fatal("heartbeat did not start renewal")
 	}
 
-	if err := engine.StopWorkflow(workflowID); err != nil {
-		t.Fatalf("stop old run before renewal completes: %v", err)
-	}
+	// Simulate another runner taking the workflow lease while this
+	// heartbeat is inside its renewal call. The old local run remains
+	// registered until the replacement deployment supersedes it.
+	leases.mu.Lock()
+	delete(leases.leases, workflowID)
+	leases.mu.Unlock()
 	pauseMu := engine.pauseLock(workflowID)
 	pauseMu.Lock()
 	close(leases.unblockRenew)
