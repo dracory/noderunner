@@ -242,6 +242,10 @@ func openCoordinationTestDB(t *testing.T, path string) (*sql.DB, *nodestore.Enti
 		_ = db.Close()
 		t.Fatalf("NewRunStoresFromDB: %v", err)
 	}
+	// t.Cleanup runs LIFO. Registering the close here, before workflow-stop
+	// cleanups, makes those stops run first so in-flight store operations do
+	// not recreate SQLite journal files while TempDir is removed.
+	t.Cleanup(func() { _ = db.Close() })
 	return db, stores.Coordination
 }
 
@@ -276,7 +280,6 @@ func TestWaitNotifyRestartPreservesWaiterAndSignalCount(t *testing.T) {
 	}
 
 	db2, store2 := openCoordinationTestDB(t, dbPath)
-	defer func() { _ = db2.Close() }()
 	engine2 := NewWorkflowEngine()
 	configureCoordinationEngine(t, engine2, db2, store2)
 	if _, err := engine2.DeployWorkflow(ctx, workflow, nil); err != nil {
@@ -295,9 +298,7 @@ func TestWaitNotifyTwoEnginesShareSQLStore(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "shared-coordination.db")
 
 	dbA, storeA := openCoordinationTestDB(t, dbPath)
-	defer func() { _ = dbA.Close() }()
 	dbB, storeB := openCoordinationTestDB(t, dbPath)
-	defer func() { _ = dbB.Close() }()
 
 	waitWorkflow := coordinationWaitOnlyFlow("wf-wait-shared")
 	engineA := NewWorkflowEngine()
