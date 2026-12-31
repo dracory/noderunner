@@ -91,6 +91,11 @@ type WorkflowEngine struct {
 	// StopWorkflow. They are held only for that short critical section,
 	// unlike deployLocks, so a stop can still interrupt a slow activation.
 	lifecycleLocks map[string]*sync.Mutex
+	// leaseRechecks marks workflows whose renewal was skipped because their
+	// lifecycle lock was contended. A failed claim consumes the mark and
+	// immediately rechecks the still-current run instead of waiting for the
+	// next shared heartbeat tick.
+	leaseRechecks map[string]bool
 	// timerWorkers owns the per-workflow durable due-timer scanners. They use
 	// their own lifecycle context; StopWorkflow is the lifecycle boundary.
 	timerWorkers map[string]context.CancelFunc
@@ -276,6 +281,7 @@ func NewWorkflowEngine() *WorkflowEngine {
 		runGen:             make(map[string]int64),
 		deployLocks:        make(map[string]*sync.Mutex),
 		lifecycleLocks:     make(map[string]*sync.Mutex),
+		leaseRechecks:      make(map[string]bool),
 		timerWorkers:       make(map[string]context.CancelFunc),
 		timerOps:           make(map[string][]runTimerOperation),
 		pendingWF:          make(map[string]string),
@@ -491,10 +497,15 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 	lifecycleMu := e.lifecycleLock(workflow.GetID())
 	lifecycleMu.Lock()
 	if err := e.claimLease(workflow.GetID()); err != nil {
+		recheck := e.consumeLeaseRecheck(workflow.GetID())
 		lifecycleMu.Unlock()
 		deployMu.Unlock()
+		if recheck {
+			go e.recheckWorkflowLease(workflow.GetID())
+		}
 		return "", nil, err
 	}
+	e.clearLeaseRecheck(workflow.GetID())
 	e.startLeaseHeartbeat()
 
 	// nodestore.Store the cancel function for this workflow and reset its

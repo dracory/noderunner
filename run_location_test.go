@@ -199,11 +199,13 @@ type runLocationLeaseStore struct {
 	runners map[string]Runner
 
 	blockNextClaim bool
+	failNextClaim  bool
 	claimStarted   chan struct{}
 	unblockClaim   chan struct{}
 	blockNextRenew bool
 	renewStarted   chan struct{}
 	unblockRenew   chan struct{}
+	renewCount     int
 }
 
 func newRunLocationLeaseStore() *runLocationLeaseStore {
@@ -220,11 +222,16 @@ func newRunLocationLeaseStore() *runLocationLeaseStore {
 func (s *runLocationLeaseStore) ClaimLease(workflowID, runnerID string, ttl time.Duration) (bool, string, error) {
 	s.mu.Lock()
 	blocked := s.blockNextClaim
+	fail := s.failNextClaim
 	s.blockNextClaim = false
+	s.failNextClaim = false
 	s.mu.Unlock()
 	if blocked {
 		close(s.claimStarted)
 		<-s.unblockClaim
+	}
+	if fail {
+		return false, "", fmt.Errorf("forced lease claim failure")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -251,6 +258,7 @@ func (s *runLocationLeaseStore) RenewLease(workflowID, runnerID string, ttl time
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.renewCount++
 	lease, ok := s.leases[workflowID]
 	if !ok || lease.RunnerID != runnerID {
 		return false, nil
@@ -548,5 +556,68 @@ func TestHeartbeatSkipsContendedWorkflowAndRenewsOthers(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("alpha redeploy did not finish")
+	}
+}
+
+func TestFailedContendedClaimTriggersImmediateLeaseRecheck(t *testing.T) {
+	ctx := context.Background()
+	engine := NewEngine()
+	engine.RunnerID = "lease-recheck-runner"
+	engine.LeaseHeartbeatInterval = time.Hour
+	leases := newRunLocationLeaseStore()
+	engine.LeaseStore = leases
+	workflowID := "lease-recheck-race"
+	newWorkflow := func() nodestore.WorkflowInterface {
+		return nodestore.NewWorkflow(workflowID).SetID(workflowID).SetNodes([]nodestore.NodeInterface{
+			nodestore.NewNode("mid", "junction").SetData(map[string]interface{}{}),
+		})
+	}
+
+	if _, err := engine.DeployWorkflow(ctx, newWorkflow(), nil); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+	defer func() { _ = engine.StopWorkflow(workflowID) }()
+
+	leases.mu.Lock()
+	leases.blockNextClaim = true
+	leases.failNextClaim = true
+	leases.mu.Unlock()
+	redeployErr := make(chan error, 1)
+	go func() {
+		_, err := engine.DeployWorkflow(ctx, newWorkflow(), nil)
+		redeployErr <- err
+	}()
+	select {
+	case <-leases.claimStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("redeploy did not start lease claim")
+	}
+
+	engine.heartbeatTick()
+	close(leases.unblockClaim)
+	select {
+	case err := <-redeployErr:
+		if err == nil {
+			t.Fatal("redeploy unexpectedly succeeded despite forced claim failure")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("redeploy did not finish")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		leases.mu.Lock()
+		renewCount := leases.renewCount
+		leases.mu.Unlock()
+		if renewCount > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("failed claim did not trigger an immediate lease recheck")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if status, _ := engine.GetWorkflowStatus(workflowID); status != "running" {
+		t.Fatalf("workflow status after successful lease recheck = %q, want running", status)
 	}
 }
