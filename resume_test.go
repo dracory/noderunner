@@ -3,6 +3,7 @@ package noderunner_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -222,6 +223,66 @@ func TestResumeDrainsDurableInbox(t *testing.T) {
 	}
 	if got := durable.count(); got != 0 {
 		t.Fatalf("durable row was not acked on delivery; %d row(s) left", got)
+	}
+}
+
+// TestResumeDeployedRetriesAfterLeaseRelease covers runner replacement:
+// runner B can boot while runner A still owns the workflow lease. The
+// initial resume reports contention, but B must retry and activate the
+// persisted deployed workflow after A releases the lease instead of
+// leaving it offline until B restarts.
+func TestResumeDeployedRetriesAfterLeaseRelease(t *testing.T) {
+	ctx := context.Background()
+	store := resumeTestStore(t)
+	leases := newFakeLeaseStore()
+
+	workflow := nodestore.NewWorkflow("lease-handoff").
+		SetID("lease-handoff").
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatalf("create workflow: %v", err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatalf("runner A deploy: %v", err)
+	}
+
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseHeartbeatInterval = 20 * time.Millisecond
+	errs := engineB.ResumeDeployed(ctx, store)
+	if len(errs) != 1 {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+	if !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume error = %v, want ErrWorkflowLeaseHeld", errs[0])
+	}
+	if status, _ := engineB.GetWorkflowStatus("lease-handoff"); status == "running" {
+		t.Fatal("runner B unexpectedly running while runner A owns the lease")
+	}
+
+	if err := engineA.StopWorkflow("lease-handoff"); err != nil {
+		t.Fatalf("runner A stop: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		status, _ := engineB.GetWorkflowStatus("lease-handoff")
+		if status == "running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("runner B did not resume after lease release; status=%s", status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := engineB.LeaseRunner("lease-handoff"); got != "runner-b" {
+		t.Fatalf("lease holder after handoff = %q, want runner-b", got)
 	}
 }
 

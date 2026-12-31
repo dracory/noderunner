@@ -91,6 +91,10 @@ type WorkflowEngine struct {
 	// StopWorkflow. They are held only for that short critical section,
 	// unlike deployLocks, so a stop can still interrupt a slow activation.
 	lifecycleLocks map[string]*sync.Mutex
+	// resumeRetries dedupes background retry loops for deployed workflows
+	// whose boot-time resume was rejected because another runner held the lease.
+	resumeRetries   map[string]bool
+	resumeRetriesMu sync.Mutex
 	// leaseRechecks marks workflows whose renewal was skipped because their
 	// lifecycle lock was contended. A failed claim consumes the mark and
 	// immediately rechecks the still-current run instead of waiting for the

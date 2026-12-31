@@ -1,6 +1,7 @@
 package noderunner
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -38,6 +39,12 @@ type LeaseStore interface {
 	// ListRunners returns all known runners.
 	ListRunners() ([]Runner, error)
 }
+
+// ErrWorkflowLeaseHeld marks a deployment rejected because another
+// live runner owns the workflow lease. It is wrapped in the returned
+// error so resume reconciliation can distinguish contention from a
+// permanent activation failure.
+var ErrWorkflowLeaseHeld = errors.New("workflow lease held by another runner")
 
 // Default lease timing: heartbeat every 5s, leases live for 15s —
 // a dead runner's leases are claimable after ~3 missed heartbeats.
@@ -87,7 +94,7 @@ func (e *WorkflowEngine) claimLease(workflowID string) error {
 		return fmt.Errorf("failed to claim workflow lease: %w", err)
 	}
 	if !held {
-		return fmt.Errorf("workflow is leased to runner %s", holder)
+		return fmt.Errorf("workflow is leased to runner %s: %w", holder, ErrWorkflowLeaseHeld)
 	}
 	return nil
 }
