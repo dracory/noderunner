@@ -87,9 +87,17 @@ type WorkflowEngine struct {
 	// an overlapping activation could register its stopper into the
 	// new run's list.
 	deployLocks map[string]*sync.Mutex
-	// timerWorkers owns the per-workflow durable due-timer scanners. They are
-	// deliberately independent of runCtx because a deployed workflow without
-	// long-lived stoppers remains deployed after activation clears runCtx.
+	// lifecycleLocks serialize lease claim + run registration against
+	// StopWorkflow. They are held only for that short critical section,
+	// unlike deployLocks, so a stop can still interrupt a slow activation.
+	lifecycleLocks map[string]*sync.Mutex
+	// leaseRechecks marks workflows whose renewal was skipped because their
+	// lifecycle lock was contended. A failed claim consumes the mark and
+	// immediately rechecks the still-current run instead of waiting for the
+	// next shared heartbeat tick.
+	leaseRechecks map[string]bool
+	// timerWorkers owns the per-workflow durable due-timer scanners. They use
+	// their own lifecycle context; StopWorkflow is the lifecycle boundary.
 	timerWorkers map[string]context.CancelFunc
 	// timerOps buffers node-requested timer mutations against the executing
 	// input envelope until the post-execution write-set opens.
@@ -272,6 +280,8 @@ func NewWorkflowEngine() *WorkflowEngine {
 		runCtx:             make(map[string]context.Context),
 		runGen:             make(map[string]int64),
 		deployLocks:        make(map[string]*sync.Mutex),
+		lifecycleLocks:     make(map[string]*sync.Mutex),
+		leaseRechecks:      make(map[string]bool),
 		timerWorkers:       make(map[string]context.CancelFunc),
 		timerOps:           make(map[string][]runTimerOperation),
 		pendingWF:          make(map[string]string),
@@ -408,6 +418,19 @@ func (e *WorkflowEngine) deployLock(workflowID string) *sync.Mutex {
 	return mu
 }
 
+// lifecycleLock returns the per-workflow mutex serializing lease
+// claim + run registration with StopWorkflow (created lazily).
+func (e *WorkflowEngine) lifecycleLock(workflowID string) *sync.Mutex {
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	mu := e.lifecycleLocks[workflowID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		e.lifecycleLocks[workflowID] = mu
+	}
+	return mu
+}
+
 // pauseLock returns the per-workflow mutex serializing pause/resume
 // transitions with paused admissions (created lazily).
 func (e *WorkflowEngine) pauseLock(workflowID string) *sync.Mutex {
@@ -460,20 +483,30 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 		nodestore.ApplyWorkflowCredentials(workflow, creds)
 	}
 
-	// Claim the DB lease first — when several engine runners share one
-	// database, only the lease holder may run a workflow. No-op when
-	// no LeaseStore is configured.
-	if err := e.claimLease(workflow.GetID()); err != nil {
-		return "", nil, err
-	}
-	e.startLeaseHeartbeat()
-
 	// Serialize deploys of this workflow from registration through
 	// activation. The activation goroutine releases the mutex. Without
 	// it a partial redeploy could interleave with the previous run's
 	// activation and end up sharing stoppers between two runs.
 	deployMu := e.deployLock(workflow.GetID())
 	deployMu.Lock()
+
+	// Claim the lease only after winning the deployment mutex. A stop
+	// racing the wait must not release a lease acquired by a deployment
+	// that has not registered yet. lifecycleLock makes the claim and the
+	// registration below atomic relative to StopWorkflow.
+	lifecycleMu := e.lifecycleLock(workflow.GetID())
+	lifecycleMu.Lock()
+	if err := e.claimLease(workflow.GetID()); err != nil {
+		recheck := e.consumeLeaseRecheck(workflow.GetID())
+		lifecycleMu.Unlock()
+		deployMu.Unlock()
+		if recheck {
+			go e.recheckWorkflowLease(workflow.GetID())
+		}
+		return "", nil, err
+	}
+	e.clearLeaseRecheck(workflow.GetID())
+	e.startLeaseHeartbeat()
 
 	// nodestore.Store the cancel function for this workflow and reset its
 	// per-run observability state (statuses + event buffer). A previous
@@ -565,6 +598,7 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 		n.SetWorkflowID(workflow.GetID())
 	}
 	e.runMu.Unlock()
+	lifecycleMu.Unlock()
 
 	// Operator-visible warning for tlsConfig nodes that disable peer
 	// verification — insecure by explicit opt-out (Node-RED parity)
@@ -600,13 +634,31 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 // lifecycle too: the runtime gate and memory-only pause backlog are cleared;
 // durable inbox rows remain persisted for a future deploy.
 func (e *WorkflowEngine) StopWorkflow(workflowID string) error {
+	_, err := e.stopWorkflow(workflowID, 0, false)
+	return err
+}
+
+// stopWorkflow implements StopWorkflow. When checkGeneration is true, the
+// stop is abandoned if the workflow's run generation advanced after the
+// caller snapshot: a lease renewal failure belonging to the old run must not
+// cancel a replacement that already claimed a fresh lease. The boolean says
+// whether the stop proceeded for the snapshotted generation.
+func (e *WorkflowEngine) stopWorkflow(workflowID string, expectedGeneration int64, checkGeneration bool) (bool, error) {
 	// Copy state and clear the maps under the lock, but stop stoppers
 	// AFTER releasing it — a stopper's Shutdown can take seconds (e.g.
 	// the httpTrigger's 5s drain), and holding runMu through that
 	// stalls status, events, inject and DiscardPending.
 	pauseMu := e.pauseLock(workflowID)
 	pauseMu.Lock()
+	lifecycleMu := e.lifecycleLock(workflowID)
+	lifecycleMu.Lock()
 	e.runMu.Lock()
+	if checkGeneration && e.runGen[workflowID] != expectedGeneration {
+		e.runMu.Unlock()
+		lifecycleMu.Unlock()
+		pauseMu.Unlock()
+		return false, nil
+	}
 	cancel, exists := e.running[workflowID]
 	stoppers := e.stoppers[workflowID]
 	if flow := e.flows[workflowID]; flow != nil {
@@ -637,6 +689,7 @@ func (e *WorkflowEngine) StopWorkflow(workflowID string) error {
 	// we don't own it.
 	e.releaseLease(workflowID)
 	e.runMu.Unlock()
+	lifecycleMu.Unlock()
 	// Drop the workflow's parked journal inputs — a stop discards any
 	// incomplete join lineage.
 	e.travelParkedMu.Lock()
@@ -653,14 +706,14 @@ func (e *WorkflowEngine) StopWorkflow(workflowID string) error {
 	}
 
 	if !exists {
-		return errors.New("workflow not running")
+		return false, errors.New("workflow not running")
 	}
 
 	// Shut down long-lived node resources (e.g. trigger listeners)
 	for _, s := range stoppers {
 		_ = s.Stop()
 	}
-	return nil
+	return true, nil
 }
 
 // setNodeStatus records the execution status of a single node
@@ -709,27 +762,10 @@ func (e *WorkflowEngine) executeWorkflow(ctx context.Context, workflow nodestore
 		if activationErr != nil {
 			e.abandonRun(workflow.GetID(), ctx, gen)
 		}
-		e.runMu.Lock()
-		// Activation is done, but a workflow with long-lived resources
-		// (e.g. an httpTrigger listener) is still "running" — it stays
-		// alive until StopWorkflow shuts the stoppers down. Only clear
-		// the entries when they still belong to THIS run — a redeploy
-		// may have replaced them while this activation was in flight.
-		if len(e.stoppers[workflow.GetID()]) == 0 && e.runCtx[workflow.GetID()] == ctx && e.runGen[workflow.GetID()] == gen {
-			delete(e.running, workflow.GetID())
-			delete(e.runCtx, workflow.GetID())
-			// A flow without long-lived stoppers reaches its terminal
-			// stopped state when activation completes. Like an explicit
-			// stop, that transition clears the pause gate; durable rows
-			// themselves remain persisted for a future deploy.
-			if flow := e.flows[workflow.GetID()]; flow != nil {
-				flow.SetPaused(false)
-			}
-			delete(e.paused, workflow.GetID())
-			delete(e.pausedRowIDs, workflow.GetID())
-			delete(e.pausedMemory, workflow.GetID())
-		}
-		e.runMu.Unlock()
+		// Activation completing is not the end of the workflow lifecycle:
+		// a deployed flow remains running and traversable even when it owns
+		// no long-lived stoppers. StopWorkflow (or a superseding redeploy) is
+		// the lifecycle boundary and owns cancellation of runCtx.
 		activated <- activationErr
 		deployMu.Unlock()
 	}()
@@ -892,9 +928,9 @@ func (e *WorkflowEngine) executeWorkflow(ctx context.Context, workflow nodestore
 		}
 		e.signalQueues(workflow.GetID())
 	}
-	// Durable timers outlive activation and stopper-less runCtx entries. The
-	// scanner is therefore keyed to the deployed workflow lifecycle and is
-	// stopped only by StopWorkflow/abandoned activation.
+	// Durable timers outlive individual activation passes. The scanner is
+	// therefore keyed to the deployed workflow lifecycle and is stopped only
+	// by StopWorkflow/abandoned activation.
 	e.startRunTimerWorker(workflow.GetID())
 }
 

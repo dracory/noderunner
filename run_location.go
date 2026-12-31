@@ -72,10 +72,18 @@ func (e *WorkflowEngine) ApplyRunLocationOperation(ctx context.Context, req RunL
 		return nil, err
 	}
 
+	// Serialize the durable mutation and its live-memory reconciliation with
+	// redeploy activation. Otherwise a release can be captured by the old run,
+	// canceled by a redeploy, and missed by the replacement run's survivor
+	// snapshot. StopWorkflow does not take this lock, so the run state is
+	// re-read after the mutation as well.
+	deployMu := e.deployLock(req.WorkflowID)
+	deployMu.Lock()
+	defer deployMu.Unlock()
+
 	e.runMu.Lock()
-	// A deployed workflow is signaled by its registered flow, not by
-	// e.running: flows without long-lived stoppers complete activation
-	// and leave the running map while staying deployed and traversable.
+	// The registered flow is the traversable definition; e.running only
+	// owns lifecycle cancellation for that deployment.
 	workflow := e.flows[req.WorkflowID]
 	paused := e.paused[req.WorkflowID]
 	runCtx := e.runCtx[req.WorkflowID]
@@ -110,6 +118,16 @@ func (e *WorkflowEngine) ApplyRunLocationOperation(ctx context.Context, req RunL
 	if err != nil {
 		return nil, err
 	}
+
+	// A stop may have raced the store mutation (stop is deliberately not
+	// deploy-serialized). Re-read the live state so reconciliation never uses
+	// a canceled context or a removed flow captured before the mutation.
+	e.runMu.Lock()
+	workflow = e.flows[req.WorkflowID]
+	paused = e.paused[req.WorkflowID]
+	runCtx = e.runCtx[req.WorkflowID]
+	e.runMu.Unlock()
+
 	e.notifyRunLocationChanged(req.WorkflowID)
 	if view != nil {
 		e.EmitEvent(req.WorkflowID, view.NodeID, "", "info",

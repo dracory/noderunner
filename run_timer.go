@@ -301,9 +301,8 @@ func completeMaterializedRunTimer(writeSet sliceWriteSetController, input nodest
 const runTimerScanInterval = 20 * time.Millisecond
 const runTimerScanBatch = 32
 
-// startRunTimerWorker starts the per-workflow due scanner. It is independent
-// of runCtx because deployed flows without long-lived stoppers remain
-// deployed after activation; StopWorkflow is the lifecycle boundary.
+// startRunTimerWorker starts the per-workflow due scanner. It uses its own
+// lifecycle context; StopWorkflow is the lifecycle boundary.
 func (e *WorkflowEngine) startRunTimerWorker(workflowID string) {
 	if workflowID == "" || e.runTimerStore() == nil {
 		return
