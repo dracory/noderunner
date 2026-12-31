@@ -153,8 +153,10 @@ func (e *WorkflowEngine) heartbeatTick() {
 
 	e.runMu.Lock()
 	ids := make([]string, 0, len(e.running))
+	generations := make(map[string]int64, len(e.running))
 	for id := range e.running {
 		ids = append(ids, id)
+		generations[id] = e.runGen[id]
 	}
 	e.runMu.Unlock()
 
@@ -167,10 +169,13 @@ func (e *WorkflowEngine) heartbeatTick() {
 		}
 		if !ok {
 			// Janitor: the lease was taken over (or lost) — stop the
-			// local copy so two runners never execute the same flow.
+			// local copy so two runners never execute the same flow. The
+			// renewal result belongs to the snapshotted generation; if a
+			// redeploy registered while this stop was waiting, its fresh
+			// lease must not be released as collateral damage.
 			lost++
 			e.EmitEvent(id, "", "", "warn", "workflow lease lost — stopping local execution")
-			_ = e.StopWorkflow(id)
+			_ = e.stopWorkflow(id, generations[id], true)
 		}
 	}
 

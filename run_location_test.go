@@ -197,13 +197,35 @@ type runLocationLeaseStore struct {
 	mu      sync.Mutex
 	leases  map[string]Lease
 	runners map[string]Runner
+
+	blockNextClaim bool
+	claimStarted   chan struct{}
+	unblockClaim   chan struct{}
+	blockNextRenew bool
+	renewStarted   chan struct{}
+	unblockRenew   chan struct{}
 }
 
 func newRunLocationLeaseStore() *runLocationLeaseStore {
-	return &runLocationLeaseStore{leases: map[string]Lease{}, runners: map[string]Runner{}}
+	return &runLocationLeaseStore{
+		leases:       map[string]Lease{},
+		runners:      map[string]Runner{},
+		claimStarted: make(chan struct{}),
+		unblockClaim: make(chan struct{}),
+		renewStarted: make(chan struct{}),
+		unblockRenew: make(chan struct{}),
+	}
 }
 
 func (s *runLocationLeaseStore) ClaimLease(workflowID, runnerID string, ttl time.Duration) (bool, string, error) {
+	s.mu.Lock()
+	blocked := s.blockNextClaim
+	s.blockNextClaim = false
+	s.mu.Unlock()
+	if blocked {
+		close(s.claimStarted)
+		<-s.unblockClaim
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	lease, ok := s.leases[workflowID]
@@ -219,6 +241,14 @@ func (s *runLocationLeaseStore) ClaimLease(workflowID, runnerID string, ttl time
 }
 
 func (s *runLocationLeaseStore) RenewLease(workflowID, runnerID string, ttl time.Duration) (bool, error) {
+	s.mu.Lock()
+	blocked := s.blockNextRenew
+	s.blockNextRenew = false
+	s.mu.Unlock()
+	if blocked {
+		close(s.renewStarted)
+		<-s.unblockRenew
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	lease, ok := s.leases[workflowID]
@@ -341,5 +371,120 @@ func TestRunLocationReleaseDoesNotLoseQueuedRedeployLease(t *testing.T) {
 	}
 	if status, _ := engine.GetWorkflowStatus(workflowID); status != "running" {
 		t.Fatalf("workflow status after lease heartbeat = %q, want running", status)
+	}
+}
+
+func TestLeaseLossStopIgnoresNewerRedeployGeneration(t *testing.T) {
+	ctx := context.Background()
+	engine := NewEngine()
+	engine.RunnerID = "runloc-generation-runner"
+	leases := newRunLocationLeaseStore()
+	engine.LeaseStore = leases
+	store := newBlockingRunLocationStore()
+	engine.DurableInboxStore = store
+	workflowID := "runloc-generation-race"
+	newWorkflow := func() nodestore.WorkflowInterface {
+		return nodestore.NewWorkflow(workflowID).SetID(workflowID).SetNodes([]nodestore.NodeInterface{
+			nodestore.NewNode("mid", "junction").SetData(map[string]interface{}{}),
+		})
+	}
+
+	if _, err := engine.DeployWorkflow(ctx, newWorkflow(), nil); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+	row := &DurableInboxItem{
+		WorkflowID: workflowID,
+		NodeID:     "mid",
+		Payload:    nodestore.NewMessage().SetPayload("generation-race"),
+		EnqueuedAt: time.Now().UTC(),
+	}
+	if err := store.FakeDurableStore.SaveInboxItem(row); err != nil {
+		t.Fatalf("seed row: %v", err)
+	}
+	store.mu.Lock()
+	store.heldID = row.ID
+	store.mu.Unlock()
+
+	opErr := make(chan error, 1)
+	go func() {
+		_, err := engine.ApplyRunLocationOperation(ctx, RunLocationOperationRequest{
+			WorkflowID: workflowID,
+			ItemID:     row.ID,
+			Operation:  RunLocationOperationRelease,
+			Operator:   "tester",
+		})
+		opErr <- err
+	}()
+	select {
+	case <-store.applyStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("release operation did not reach the store")
+	}
+
+	redeployErr := make(chan error, 1)
+	go func() {
+		_, err := engine.DeployWorkflow(ctx, newWorkflow(), nil)
+		redeployErr <- err
+	}()
+	select {
+	case err := <-redeployErr:
+		t.Fatalf("redeploy completed while release mutation was in progress: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	leases.mu.Lock()
+	leases.blockNextRenew = true
+	leases.blockNextClaim = true
+	leases.mu.Unlock()
+	heartbeatDone := make(chan struct{})
+	go func() {
+		engine.heartbeatTick()
+		close(heartbeatDone)
+	}()
+	select {
+	case <-leases.renewStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeat did not start renewal")
+	}
+
+	if err := engine.StopWorkflow(workflowID); err != nil {
+		t.Fatalf("stop old run before renewal completes: %v", err)
+	}
+	pauseMu := engine.pauseLock(workflowID)
+	pauseMu.Lock()
+	close(leases.unblockRenew)
+	close(store.unblockApply)
+
+	if err := <-opErr; err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	select {
+	case <-leases.claimStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("redeploy did not start lease claim")
+	}
+	pauseMu.Unlock()
+	close(leases.unblockClaim)
+
+	select {
+	case err := <-redeployErr:
+		if err != nil {
+			t.Fatalf("redeploy: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("redeploy did not finish")
+	}
+	defer func() { _ = engine.StopWorkflow(workflowID) }()
+	select {
+	case <-heartbeatDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeat did not finish")
+	}
+
+	if got := engine.LeaseRunner(workflowID); got != engine.RunnerID {
+		t.Fatalf("lease runner after stale heartbeat = %q, want %q", got, engine.RunnerID)
+	}
+	if status, _ := engine.GetWorkflowStatus(workflowID); status != "running" {
+		t.Fatalf("workflow status after stale heartbeat = %q, want running", status)
 	}
 }
