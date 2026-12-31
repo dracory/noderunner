@@ -362,8 +362,9 @@ func (e *WorkflowEngine) GetNode(id string) (nodebase.NodeExecutor, bool) {
 }
 
 // deployTimeout bounds how long DeployWorkflow waits for activation
-// (e.g. an mqttIn subscribe).
-const deployTimeout = 30 * time.Second
+// (e.g. an mqttIn subscribe). It is a package variable so tests can
+// shorten the timeout without slowing the suite down.
+var deployTimeout = 30 * time.Second
 
 // ExecuteWorkflow starts a workflow; activation runs in the background.
 // Use DeployWorkflow when the caller needs the activation outcome.
@@ -404,7 +405,18 @@ func (e *WorkflowEngine) deployWorkflow(ctx context.Context, workflow nodestore.
 			return "", aerr
 		}
 		return id, nil
+	case <-ctx.Done():
+		// A caller-cancelled deployment must not finish activating later,
+		// for the same reason a timed-out deployment must not: the caller
+		// receives an error and does not persist the deployed flag.
+		_ = e.StopWorkflow(id)
+		return "", fmt.Errorf("workflow %s activation canceled: %w", id, ctx.Err())
 	case <-time.After(deployTimeout):
+		// The caller will treat the deployment as failed and will not persist
+		// its deployed flag. Roll the run back before returning so activation
+		// cannot finish later and leave routes or listeners online without
+		// being eligible for restart recovery.
+		_ = e.StopWorkflow(id)
 		return "", fmt.Errorf("workflow %s activation timed out", id)
 	}
 }
