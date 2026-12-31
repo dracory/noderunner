@@ -166,7 +166,12 @@ func (e *WorkflowEngine) heartbeatTick() {
 		// slow. Release the lock before stopping so StopWorkflow keeps its
 		// pause-lock -> lifecycle-lock ordering.
 		lifecycleMu := e.lifecycleLock(id)
-		lifecycleMu.Lock()
+		// A contended lifecycle lock means a deployment is already performing
+		// this workflow's lease claim/registration. Revisit it on the next tick
+		// rather than letting one slow claim delay renewal of unrelated leases.
+		if !lifecycleMu.TryLock() {
+			continue
+		}
 		e.runMu.Lock()
 		_, running := e.running[id]
 		generation := e.runGen[id]

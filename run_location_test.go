@@ -491,3 +491,62 @@ func TestLeaseLossStopIgnoresNewerRedeployGeneration(t *testing.T) {
 		t.Fatalf("workflow status after stale heartbeat = %q, want running", status)
 	}
 }
+
+func TestHeartbeatSkipsContendedWorkflowAndRenewsOthers(t *testing.T) {
+	ctx := context.Background()
+	engine := NewEngine()
+	engine.RunnerID = "heartbeat-independent-runner"
+	leases := newRunLocationLeaseStore()
+	engine.LeaseStore = leases
+	newWorkflow := func(workflowID string) nodestore.WorkflowInterface {
+		return nodestore.NewWorkflow(workflowID).SetID(workflowID).SetNodes([]nodestore.NodeInterface{
+			nodestore.NewNode("mid", "junction").SetData(map[string]interface{}{}),
+		})
+	}
+
+	for _, workflowID := range []string{"heartbeat-alpha", "heartbeat-beta"} {
+		if _, err := engine.DeployWorkflow(ctx, newWorkflow(workflowID), nil); err != nil {
+			t.Fatalf("deploy %s: %v", workflowID, err)
+		}
+	}
+	defer func() {
+		_ = engine.StopWorkflow("heartbeat-alpha")
+		_ = engine.StopWorkflow("heartbeat-beta")
+	}()
+
+	leases.mu.Lock()
+	leases.blockNextClaim = true
+	beta := leases.leases["heartbeat-beta"]
+	beta.ExpiresAt = time.Now().Add(50 * time.Millisecond)
+	leases.leases["heartbeat-beta"] = beta
+	leases.mu.Unlock()
+
+	redeployErr := make(chan error, 1)
+	go func() {
+		_, err := engine.DeployWorkflow(ctx, newWorkflow("heartbeat-alpha"), nil)
+		redeployErr <- err
+	}()
+	select {
+	case <-leases.claimStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("redeploy did not start alpha lease claim")
+	}
+
+	engine.heartbeatTick()
+	leases.mu.Lock()
+	betaExpiry := leases.leases["heartbeat-beta"].ExpiresAt
+	leases.mu.Unlock()
+	if time.Until(betaExpiry) < 5*time.Second {
+		t.Fatalf("beta lease was not renewed while alpha claim was contended; expires in %v", time.Until(betaExpiry))
+	}
+
+	close(leases.unblockClaim)
+	select {
+	case err := <-redeployErr:
+		if err != nil {
+			t.Fatalf("alpha redeploy: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("alpha redeploy did not finish")
+	}
+}
