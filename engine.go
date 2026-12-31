@@ -87,6 +87,10 @@ type WorkflowEngine struct {
 	// an overlapping activation could register its stopper into the
 	// new run's list.
 	deployLocks map[string]*sync.Mutex
+	// lifecycleLocks serialize lease claim + run registration against
+	// StopWorkflow. They are held only for that short critical section,
+	// unlike deployLocks, so a stop can still interrupt a slow activation.
+	lifecycleLocks map[string]*sync.Mutex
 	// timerWorkers owns the per-workflow durable due-timer scanners. They use
 	// their own lifecycle context; StopWorkflow is the lifecycle boundary.
 	timerWorkers map[string]context.CancelFunc
@@ -271,6 +275,7 @@ func NewWorkflowEngine() *WorkflowEngine {
 		runCtx:             make(map[string]context.Context),
 		runGen:             make(map[string]int64),
 		deployLocks:        make(map[string]*sync.Mutex),
+		lifecycleLocks:     make(map[string]*sync.Mutex),
 		timerWorkers:       make(map[string]context.CancelFunc),
 		timerOps:           make(map[string][]runTimerOperation),
 		pendingWF:          make(map[string]string),
@@ -407,6 +412,19 @@ func (e *WorkflowEngine) deployLock(workflowID string) *sync.Mutex {
 	return mu
 }
 
+// lifecycleLock returns the per-workflow mutex serializing lease
+// claim + run registration with StopWorkflow (created lazily).
+func (e *WorkflowEngine) lifecycleLock(workflowID string) *sync.Mutex {
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	mu := e.lifecycleLocks[workflowID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		e.lifecycleLocks[workflowID] = mu
+	}
+	return mu
+}
+
 // pauseLock returns the per-workflow mutex serializing pause/resume
 // transitions with paused admissions (created lazily).
 func (e *WorkflowEngine) pauseLock(workflowID string) *sync.Mutex {
@@ -459,20 +477,25 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 		nodestore.ApplyWorkflowCredentials(workflow, creds)
 	}
 
-	// Claim the DB lease first — when several engine runners share one
-	// database, only the lease holder may run a workflow. No-op when
-	// no LeaseStore is configured.
-	if err := e.claimLease(workflow.GetID()); err != nil {
-		return "", nil, err
-	}
-	e.startLeaseHeartbeat()
-
 	// Serialize deploys of this workflow from registration through
 	// activation. The activation goroutine releases the mutex. Without
 	// it a partial redeploy could interleave with the previous run's
 	// activation and end up sharing stoppers between two runs.
 	deployMu := e.deployLock(workflow.GetID())
 	deployMu.Lock()
+
+	// Claim the lease only after winning the deployment mutex. A stop
+	// racing the wait must not release a lease acquired by a deployment
+	// that has not registered yet. lifecycleLock makes the claim and the
+	// registration below atomic relative to StopWorkflow.
+	lifecycleMu := e.lifecycleLock(workflow.GetID())
+	lifecycleMu.Lock()
+	if err := e.claimLease(workflow.GetID()); err != nil {
+		lifecycleMu.Unlock()
+		deployMu.Unlock()
+		return "", nil, err
+	}
+	e.startLeaseHeartbeat()
 
 	// nodestore.Store the cancel function for this workflow and reset its
 	// per-run observability state (statuses + event buffer). A previous
@@ -564,6 +587,7 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 		n.SetWorkflowID(workflow.GetID())
 	}
 	e.runMu.Unlock()
+	lifecycleMu.Unlock()
 
 	// Operator-visible warning for tlsConfig nodes that disable peer
 	// verification — insecure by explicit opt-out (Node-RED parity)
@@ -605,6 +629,8 @@ func (e *WorkflowEngine) StopWorkflow(workflowID string) error {
 	// stalls status, events, inject and DiscardPending.
 	pauseMu := e.pauseLock(workflowID)
 	pauseMu.Lock()
+	lifecycleMu := e.lifecycleLock(workflowID)
+	lifecycleMu.Lock()
 	e.runMu.Lock()
 	cancel, exists := e.running[workflowID]
 	stoppers := e.stoppers[workflowID]
@@ -636,6 +662,7 @@ func (e *WorkflowEngine) StopWorkflow(workflowID string) error {
 	// we don't own it.
 	e.releaseLease(workflowID)
 	e.runMu.Unlock()
+	lifecycleMu.Unlock()
 	// Drop the workflow's parked journal inputs — a stop discards any
 	// incomplete join lineage.
 	e.travelParkedMu.Lock()
