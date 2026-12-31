@@ -173,9 +173,11 @@ func (e *WorkflowEngine) heartbeatTick() {
 			// renewal result belongs to the snapshotted generation; if a
 			// redeploy registered while this stop was waiting, its fresh
 			// lease must not be released as collateral damage.
-			lost++
 			e.EmitEvent(id, "", "", "warn", "workflow lease lost — stopping local execution")
-			_ = e.stopWorkflow(id, generations[id], true)
+			stopped, _ := e.stopWorkflow(id, generations[id], true)
+			if stopped {
+				lost++
+			}
 		}
 	}
 

@@ -623,14 +623,16 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 // lifecycle too: the runtime gate and memory-only pause backlog are cleared;
 // durable inbox rows remain persisted for a future deploy.
 func (e *WorkflowEngine) StopWorkflow(workflowID string) error {
-	return e.stopWorkflow(workflowID, 0, false)
+	_, err := e.stopWorkflow(workflowID, 0, false)
+	return err
 }
 
 // stopWorkflow implements StopWorkflow. When checkGeneration is true, the
 // stop is abandoned if the workflow's run generation advanced after the
 // caller snapshot: a lease renewal failure belonging to the old run must not
-// cancel a replacement that already claimed a fresh lease.
-func (e *WorkflowEngine) stopWorkflow(workflowID string, expectedGeneration int64, checkGeneration bool) error {
+// cancel a replacement that already claimed a fresh lease. The boolean says
+// whether the stop proceeded for the snapshotted generation.
+func (e *WorkflowEngine) stopWorkflow(workflowID string, expectedGeneration int64, checkGeneration bool) (bool, error) {
 	// Copy state and clear the maps under the lock, but stop stoppers
 	// AFTER releasing it — a stopper's Shutdown can take seconds (e.g.
 	// the httpTrigger's 5s drain), and holding runMu through that
@@ -644,7 +646,7 @@ func (e *WorkflowEngine) stopWorkflow(workflowID string, expectedGeneration int6
 		e.runMu.Unlock()
 		lifecycleMu.Unlock()
 		pauseMu.Unlock()
-		return nil
+		return false, nil
 	}
 	cancel, exists := e.running[workflowID]
 	stoppers := e.stoppers[workflowID]
@@ -693,14 +695,14 @@ func (e *WorkflowEngine) stopWorkflow(workflowID string, expectedGeneration int6
 	}
 
 	if !exists {
-		return errors.New("workflow not running")
+		return false, errors.New("workflow not running")
 	}
 
 	// Shut down long-lived node resources (e.g. trigger listeners)
 	for _, s := range stoppers {
 		_ = s.Stop()
 	}
-	return nil
+	return true, nil
 }
 
 // setNodeStatus records the execution status of a single node
