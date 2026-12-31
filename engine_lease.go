@@ -144,6 +144,54 @@ func (e *WorkflowEngine) leaseHeartbeat() {
 	}
 }
 
+// consumeLeaseRecheck atomically consumes a skipped-renewal mark.
+func (e *WorkflowEngine) consumeLeaseRecheck(workflowID string) bool {
+	e.runMu.Lock()
+	defer e.runMu.Unlock()
+	recheck := e.leaseRechecks[workflowID]
+	delete(e.leaseRechecks, workflowID)
+	return recheck
+}
+
+// clearLeaseRecheck drops a skipped-renewal mark after a successful claim;
+// the claim itself has already refreshed ownership.
+func (e *WorkflowEngine) clearLeaseRecheck(workflowID string) {
+	e.runMu.Lock()
+	delete(e.leaseRechecks, workflowID)
+	e.runMu.Unlock()
+}
+
+// recheckWorkflowLease renews one workflow outside the shared heartbeat
+// loop. It is used when a contended deployment caused the periodic pass to
+// skip that workflow and the deployment subsequently failed to claim the
+// lease, so the still-current run must not wait for the next tick.
+func (e *WorkflowEngine) recheckWorkflowLease(workflowID string) {
+	if e.LeaseStore == nil {
+		return
+	}
+	runnerID := e.runnerID()
+	lifecycleMu := e.lifecycleLock(workflowID)
+	lifecycleMu.Lock()
+	e.runMu.Lock()
+	_, running := e.running[workflowID]
+	generation := e.runGen[workflowID]
+	e.runMu.Unlock()
+	if !running {
+		lifecycleMu.Unlock()
+		return
+	}
+	ok, err := e.LeaseStore.RenewLease(workflowID, runnerID, e.leaseTTL())
+	lifecycleMu.Unlock()
+	if err != nil {
+		e.EmitEvent(workflowID, "", "", "warn", fmt.Sprintf("lease renewal failed: %v", err))
+		return
+	}
+	if !ok {
+		e.EmitEvent(workflowID, "", "", "warn", "workflow lease lost — stopping local execution")
+		_, _ = e.stopWorkflow(workflowID, generation, true)
+	}
+}
+
 // heartbeatTick performs one renew + janitor + runner-upsert pass.
 func (e *WorkflowEngine) heartbeatTick() {
 	if e.LeaseStore == nil {
@@ -160,17 +208,46 @@ func (e *WorkflowEngine) heartbeatTick() {
 
 	lost := 0
 	for _, id := range ids {
+		// Renew while holding the same lifecycle lock as lease claim +
+		// registration. The generation and ownership observed by the renewal
+		// therefore belong to one run even when another workflow operation is
+		// slow. Release the lock before stopping so StopWorkflow keeps its
+		// pause-lock -> lifecycle-lock ordering.
+		lifecycleMu := e.lifecycleLock(id)
+		// A contended lifecycle lock means a deployment is already performing
+		// this workflow's lease claim/registration. Revisit it on the next tick
+		// rather than letting one slow claim delay renewal of unrelated leases.
+		if !lifecycleMu.TryLock() {
+			e.runMu.Lock()
+			e.leaseRechecks[id] = true
+			e.runMu.Unlock()
+			continue
+		}
+		e.runMu.Lock()
+		_, running := e.running[id]
+		generation := e.runGen[id]
+		e.runMu.Unlock()
+		if !running {
+			lifecycleMu.Unlock()
+			continue
+		}
 		ok, err := e.LeaseStore.RenewLease(id, runnerID, e.leaseTTL())
+		lifecycleMu.Unlock()
 		if err != nil {
 			e.EmitEvent(id, "", "", "warn", fmt.Sprintf("lease renewal failed: %v", err))
 			continue
 		}
 		if !ok {
 			// Janitor: the lease was taken over (or lost) — stop the
-			// local copy so two runners never execute the same flow.
-			lost++
+			// local copy so two runners never execute the same flow. The
+			// renewal result belongs to the snapshotted generation; if a
+			// redeploy registered while this stop was waiting, its fresh
+			// lease must not be released as collateral damage.
 			e.EmitEvent(id, "", "", "warn", "workflow lease lost — stopping local execution")
-			_ = e.StopWorkflow(id)
+			stopped, _ := e.stopWorkflow(id, generation, true)
+			if stopped {
+				lost++
+			}
 		}
 	}
 
