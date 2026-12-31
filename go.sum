@@ -66,6 +66,8 @@ github.com/dop251/goja v0.0.0-20261229123615-bc4beeab621b h1:uE8z0XLOO+N5g4ZcaDf
 github.com/dop251/goja v0.0.0-20261229123615-bc4beeab621b/go.mod h1:ZaV6lqklXZPjpirFUQxR/hRDHNY+nl5JQF4b2is8JZ4=
 github.com/dop251/goja v0.0.0-20261230221936-7d7fc5d13c9e h1:jbFvakj9XcIzf+wed/eSjrXKiuTtGxpBexIXpo4Km3U=
 github.com/dop251/goja v0.0.0-20261230221936-7d7fc5d13c9e/go.mod h1:ZaV6lqklXZPjpirFUQxR/hRDHNY+nl5JQF4b2is8JZ4=
+github.com/dop251/goja v0.0.0-20261231123138-920737dd7ef2 h1:g3QaJ8tNftkpshrD4i6fpH27pcBKJ9rs66iCVDEOZxU=
+github.com/dop251/goja v0.0.0-20261231123138-920737dd7ef2/go.mod h1:ZaV6lqklXZPjpirFUQxR/hRDHNY+nl5JQF4b2is8JZ4=
 github.com/dracory/dataobject v1.8.1 h1:SmueGjpWWKA+/prMONgt+i8qOkGy4+RzXwOUVQlwb/A=
 github.com/dracory/dataobject v1.8.1/go.mod h1:R6COTPNDPMBBsIKjBHE+M04K53VUYwzR8vln/FEKqzo=
 github.com/dracory/entitystore v1.26.1 h1:oQSgRe4M/B893O+KLNrgCt+vYxQ4NZuKokZqxPAHBYI=
@@ -80,12 +82,16 @@ github.com/dracory/entitystore v1.28.1 h1:s4L4squcjcFbAsMhXs9ko3N25Tf4CH52VepU8x
 github.com/dracory/entitystore v1.28.1/go.mod h1:3q4nJNuQY4etXZnYx7lp6/fVdFJX70rhdrkD7u676ow=
 github.com/dracory/entitystore v1.28.2 h1:jLkZNF8K2cWcxM44TUAseQMpSakkQNVrJZB1U/JhXPA=
 github.com/dracory/entitystore v1.28.2/go.mod h1:ekf9xo8CjxWsdjhX9DQl9SG5EQuoXIHxXCxOZbxMMzM=
+github.com/dracory/entitystore v1.28.3 h1:JOfKvB0oRE41lMAttEqTpuvDfhBC7Rbde4Zrg1ROBgo=
+github.com/dracory/entitystore v1.28.3/go.mod h1:0GRJY8U0+tcPg7eofDUEn7LracGtfWxXCA4iAoqGM9k=
 github.com/dracory/llm v1.10.0 h1:k7jhSat3rchWi8rbo4NdVvQxZKIzsIzoHMsbEGCnblI=
 github.com/dracory/llm v1.10.0/go.mod h1:4o6jHPVlBCfhs8mUoZ42IEUrClL9l4883+pIT3VxzxE=
 github.com/dracory/neat v0.64.0 h1:3FFfFlOfNgd0PflrgM5/FqlpDytvXH6FLgz85OOCo0U=
 github.com/dracory/neat v0.64.0/go.mod h1:UXvxqury++bQeOxCYrhn3aecITIrz5G+Q6H6s890mTk=
 github.com/dracory/neat v0.68.0 h1:2r7oJlbQ+E5EGkRxe6ajcyQVpWc3/iYncfSTDH04vPU=
 github.com/dracory/neat v0.68.0/go.mod h1:kd+rJzYAm+p0KjfhNErVqP8GIvoqCdCMDpX4aMHLyig=
+github.com/dracory/neat v0.69.0 h1:MNpJhXYLSv4x0rfw49hnqyGVzIRsbO987l6v8cwENcc=
+github.com/dracory/neat v0.69.0/go.mod h1:kd+rJzYAm+p0KjfhNErVqP8GIvoqCdCMDpX4aMHLyig=
 github.com/dracory/nodebase v0.18.1 h1:cE9Fxxmxm35M1MdHgrYZ98sLoUxyPFu5RDRZW5UBfds=
 github.com/dracory/nodebase v0.18.1/go.mod h1:PVHiLxSgkj9e1YRcY2zP1zds2ZOsKqBx4RYWlyLm65g=
 github.com/dracory/nodebase v0.18.2 h1:Q1DLcSkKqe7MMAYm3vNLhYRs8F3XM+TSIvXdbc3YMPo=
@@ -116,6 +122,8 @@ github.com/dracory/nodebase v0.28.0 h1:jfb1ECQ7BvyLNZ1/DzRcjY89FIZVpRnDdzbnTZ3bC
 github.com/dracory/nodebase v0.28.0/go.mod h1:MUw4hh9xWneD0gAD+XAPyL2wg3XdkhwsOpE7kyM9rxY=
 github.com/dracory/nodebase v0.30.0 h1:VYwSYtq3HqZ2diq6CNe4ss3p55PyU28H+DHVR8nLq/I=
 github.com/dracory/nodebase v0.30.0/go.mod h1:eIpJZpgdhW5yMp0anConJ4wazCOkpI07BDFi9IZxWk4=
+github.com/dracory/nodebase v0.32.1 h1:AUlwDUNzVEaKDOPd2nF0rsWHTFQro8GlBfJSSmKm1fs=
+github.com/dracory/nodebase v0.32.1/go.mod h1:5JpxV15jKXQGMh0tToy/J11IxwyoOuaZGXgO7/RoIgs=
 github.com/dracory/nodestore v0.18.0 h1:6HkNg5OaprqpHSkCSBwm+HEEZ1jbSu8BsWueTHOwZ30=
 github.com/dracory/nodestore v0.18.0/go.mod h1:FVv2zQsj1PRFLTeVqm5kH4P/KTgRH9f8rxhJ0epb/+k=
 github.com/dracory/nodestore v0.19.0 h1:JUWAdgwPFwbdRCq18C1nW+dfe2Vbl7YqOEbyxLSyMvQ=
@@ -144,6 +152,8 @@ github.com/dracory/nodestore v0.30.1-0.20261231144640-62667fa2abb1 h1:0ObIK+43qs
 github.com/dracory/nodestore v0.30.1-0.20261231144640-62667fa2abb1/go.mod h1:9wPCTY6RrV0a50ZsH6k+CB5c6i0ZCtuIqFAUscSKlAI=
 github.com/dracory/nodestore v0.31.0 h1:MdXhySoeuRn3d7CLDmMfSq7qvHrMWe0E+nSLYEWLYN4=
 github.com/dracory/nodestore v0.31.0/go.mod h1:9wPCTY6RrV0a50ZsH6k+CB5c6i0ZCtuIqFAUscSKlAI=
+github.com/dracory/nodestore v0.32.1 h1:fX3xEAf1i4BIs1wrIlgtBJeXbanZqzmywMlC7169AKM=
+github.com/dracory/nodestore v0.32.1/go.mod h1:t9JtwkakKUEGF30ncmyOiFBwuzfMuSTt0ba55e4om2U=
 github.com/dromara/carbon/v2 v2.7.2 h1:Rih5G1b7QK8SKw1VrvISpqAglKtOCAWpXU8qBaaYQ+c=
 github.com/dromara/carbon/v2 v2.7.2/go.mod h1:GHBwozp4XxEhCri2PaInUwMi7C2QwqulfFjxC0qx6TA=
 github.com/dromara/carbon/v2 v2.7.3 h1:V4rvWPc8TDS6cJsDz5h2GxfVg6tM5w3JNZisNLrnnlc=
