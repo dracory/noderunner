@@ -116,9 +116,16 @@ type WorkflowEngine struct {
 	// AllowExec gates the exec node's arbitrary command execution.
 	// Default off; enabled by the consuming application (wired in main).
 	AllowExec bool
-	// FileRoot restricts file/fileIn node paths to a root directory.
-	// Empty means unrestricted; set by the consuming application (wired in main).
+	// FileRoot restricts local filesystem node paths to a root directory
+	// when filesystem access is confined. Empty means filesystem access is
+	// disabled unless FileAccess explicitly opts into unrestricted access;
+	// set by the consuming application (wired in main).
 	FileRoot string
+	// FileAccess is the engine's filesystem access policy. The zero value
+	// is disabled (fail closed); setting FileRoot without an explicit mode
+	// infers confined access for backwards-compatible host configuration.
+	// FileAccessUnrestricted is a deliberate dangerous opt-in.
+	FileAccess nodebase.FileAccessMode
 	// HTTPAuthenticator authenticates requests arriving at node-served
 	// HTTP listeners (submitIn auth "admin"). It returns the
 	// authenticated username — stamped into msg.submit.submittedBy.

@@ -125,6 +125,7 @@ func TestEphemeralTraversalDurableTypePersists(t *testing.T) {
 
 	engine := NewEngine()
 	engine.DurableInboxStore = store
+	engine.FileRoot = dir
 	deployEphemeral(t, engine, workflow)
 
 	injectStamped(t, engine, workflow.ID, "side-effect")
@@ -201,6 +202,7 @@ func TestEphemeralOverrideInDurableTraversal(t *testing.T) {
 
 	engine := NewEngine()
 	engine.DurableInboxStore = store
+	engine.FileRoot = dir
 	deployEphemeral(t, engine, workflow)
 
 	msgID, _, err := engine.InjectMessage(workflow.ID, "inj", &Message{Payload: "hi", Metadata: map[string]interface{}{}})

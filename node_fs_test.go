@@ -295,6 +295,7 @@ func TestFsInLocalDir(t *testing.T) {
 	}
 
 	engine := NewEngine()
+	engine.FileAccess = nodebase.FileAccessUnrestricted
 	if _, err := engine.ExecuteWorkflow(context.Background(), workflow, nil); err != nil {
 		t.Fatalf("deploy failed: %v", err)
 	}
@@ -314,8 +315,10 @@ func TestFsInLocalDir(t *testing.T) {
 // TestFsOutLocalDir sends a message through fsOut on a local locator
 // and checks the file content (tmp+rename publish).
 func TestFsOutLocalDir(t *testing.T) {
-	outDir := filepath.Join(t.TempDir(), "nested")
+	root := t.TempDir()
+	outDir := filepath.Join(root, "nested")
 	engine := NewEngine()
+	engine.FileRoot = root
 
 	writer := fileExecutor(t, engine, "fsOut", map[string]interface{}{
 		"location":  outDir,
@@ -364,10 +367,12 @@ func TestFsOutLocalDir(t *testing.T) {
 // TestFsOutMsgFilename checks filenameType=msg is reduced to a base name.
 func TestFsOutMsgFilename(t *testing.T) {
 	outDir := t.TempDir()
+	engine := NewEngine()
+	engine.FileRoot = outDir
 	node := NewFsOutNode("w", &FsOutConfig{
 		Location:     outDir,
 		FilenameType: "msg",
-	}, NewEngine())
+	}, engine)
 	out, err := node.Execute(context.Background(), &Message{
 		Payload:  "x",
 		Metadata: map[string]interface{}{"filename": "../escape/evil.txt"},
