@@ -367,6 +367,32 @@ func findNodeByID(workflow nodestore.WorkflowInterface, id string) (nodestore.No
 	return nil, false
 }
 
+func TestExpandComponentsExactMatchBeforeCommaSplit(t *testing.T) {
+	workflow := nodestore.NewWorkflow("Component Comma Refs").SetID("test-component-comma-refs").SetNodes([]nodestore.NodeInterface{
+		componentDefNode(
+			"defComma", "Comma",
+			nil, nil, nil,
+			[]interface{}{
+				map[string]interface{}{"id": "read,reply", "type": "linkIn", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "call", "type": "linkCall", "data": map[string]interface{}{"link": "read,reply"}},
+			},
+			nil,
+		),
+		nodestore.NewNode("inst", "component:defComma").SetData(map[string]interface{}{}),
+	})
+
+	if err := ExpandComponents(workflow, false); err != nil {
+		t.Fatalf("ExpandComponents: %v", err)
+	}
+	call, ok := findNodeByID(workflow, "inst/call")
+	if !ok {
+		t.Fatalf("expanded link call missing; nodes=%+v", workflow.GetNodes())
+	}
+	if got := call.GetData()["link"]; got != "inst/read,reply" {
+		t.Fatalf("link = %#v, want exact comma-containing id remapped", got)
+	}
+}
+
 // TestComponentRecursiveRejected documents the v1 boundary: a component
 // that contains an instance of itself fails deploy with a clear error
 // instead of expanding forever. Non-recursive nesting works.

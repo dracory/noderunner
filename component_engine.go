@@ -519,6 +519,12 @@ func remapComponentIDRefs(data map[string]interface{}, idMap map[string]string) 
 				}
 			}
 		case string:
+			// A complete-string match wins first: ids may themselves contain
+			// commas, while unmatched strings are legacy comma-separated lists.
+			if mapped, hit := idMap[v]; hit {
+				data[key] = mapped
+				continue
+			}
 			parts := strings.Split(v, ",")
 			for i, p := range parts {
 				if mapped, hit := idMap[strings.TrimSpace(p)]; hit {
