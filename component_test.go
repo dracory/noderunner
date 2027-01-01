@@ -421,6 +421,33 @@ func TestExpandComponentsExactMatchBeforeCommaSplit(t *testing.T) {
 	}
 }
 
+func TestExpandComponentsScalarCommaRefDoesNotSplit(t *testing.T) {
+	workflow := nodestore.NewWorkflow("Component Scalar Comma Ref").SetID("test-component-scalar-comma-ref").SetNodes([]nodestore.NodeInterface{
+		componentDefNode(
+			"defScalarComma", "ScalarComma",
+			nil, nil, nil,
+			[]interface{}{
+				map[string]interface{}{"id": "read", "type": "function", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "reply", "type": "function", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "query", "type": "mysql", "data": map[string]interface{}{"mydb": "read,reply"}},
+			},
+			nil,
+		),
+		nodestore.NewNode("inst", "component:defScalarComma").SetData(map[string]interface{}{}),
+	})
+
+	if err := ExpandComponents(workflow, false); err != nil {
+		t.Fatalf("ExpandComponents: %v", err)
+	}
+	query, ok := findNodeByID(workflow, "inst/query")
+	if !ok {
+		t.Fatalf("expanded query node missing; nodes=%+v", workflow.GetNodes())
+	}
+	if got := query.GetData()["mydb"]; got != "read,reply" {
+		t.Fatalf("mydb = %#v, want unmatched scalar id preserved without comma splitting", got)
+	}
+}
+
 // TestComponentRecursiveRejected documents the v1 boundary: a component
 // that contains an instance of itself fails deploy with a clear error
 // instead of expanding forever. Non-recursive nesting works.

@@ -525,8 +525,8 @@ func remapComponentIDRefs(data map[string]interface{}, idMap map[string]string) 
 			if isScalarComponentIDRef(key) {
 				if mapped, hit := idMap[v]; hit {
 					data[key] = mapped
-					continue
 				}
+				continue
 			}
 			parts := strings.Split(v, ",")
 			for i, p := range parts {
