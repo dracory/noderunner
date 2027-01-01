@@ -108,14 +108,14 @@ func TestGenerationRollbackDoesNotStopReplacement(t *testing.T) {
 	workflow := nodestore.NewWorkflow("replacement").SetID("wf-generation-rollback")
 	ctx := context.Background()
 
-	id, oldGen, activated, err := engine.startRun(ctx, workflow, nil, DeployFull)
+	id, oldGen, activated, err := engine.startRun(ctx, workflow, nil, DeployFull, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := <-activated; err != nil {
 		t.Fatal(err)
 	}
-	_, newGen, activated, err := engine.startRun(ctx, workflow, nil, DeployFull)
+	_, newGen, activated, err := engine.startRun(ctx, workflow, nil, DeployFull, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -92,12 +92,40 @@ func (e *WorkflowEngine) claimLease(workflowID string) error {
 	}
 	held, holder, err := e.LeaseStore.ClaimLease(workflowID, e.runnerID(), e.leaseTTL())
 	if err != nil {
-		return fmt.Errorf("failed to claim workflow lease: %w", err)
+		return fmt.Errorf("%w: %w", errWorkflowLeaseClaim, err)
 	}
 	if !held {
 		return fmt.Errorf("workflow is leased to runner %s: %w", holder, ErrWorkflowLeaseHeld)
 	}
 	return nil
+}
+
+type leaseRenewalValidityStore interface {
+	RenewLeaseWithValidity(workflowID, runnerID string, ttl time.Duration) (bool, time.Duration, error)
+}
+
+// renewLeaseForActivation verifies ownership immediately before a recovered
+// workflow is registered. Lease stores that expose the post-write validity
+// bound must leave enough time for the first heartbeat. For older/custom
+// stores, the synchronous renewal duration is a conservative bound: if the
+// call returns quickly enough, the new expiry cannot already be inside the
+// first heartbeat window.
+func (e *WorkflowEngine) renewLeaseForActivation(workflowID string) (bool, error) {
+	ttl := e.leaseTTL()
+	if store, ok := e.LeaseStore.(leaseRenewalValidityStore); ok {
+		owned, validFor, err := store.RenewLeaseWithValidity(workflowID, e.runnerID(), ttl)
+		if err != nil || !owned {
+			return owned, err
+		}
+		return validFor > e.heartbeatInterval(), nil
+	}
+
+	started := time.Now()
+	owned, err := e.LeaseStore.RenewLease(workflowID, e.runnerID(), ttl)
+	if err != nil || !owned {
+		return owned, err
+	}
+	return time.Since(started)+e.heartbeatInterval() < ttl, nil
 }
 
 // releaseLease drops the workflow lease if this runner owns it.

@@ -47,6 +47,157 @@ func resumeTestStore(t *testing.T) *nodestore.Store {
 	return store
 }
 
+type workflowFindGateStore struct {
+	nodestore.StoreInterface
+	mu      sync.Mutex
+	armed   bool
+	target  string
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *workflowFindGateStore) WorkflowFindByID(ctx context.Context, id string) (nodestore.WorkflowInterface, error) {
+	workflow, err := s.StoreInterface.WorkflowFindByID(ctx, id)
+	s.mu.Lock()
+	arm := !s.armed && id == s.target
+	if arm {
+		s.armed = true
+		close(s.started)
+	}
+	s.mu.Unlock()
+	if arm {
+		<-s.release
+	}
+	return workflow, err
+}
+
+type validationGateStore struct {
+	nodestore.StoreInterface
+	leases   *fakeLeaseStore
+	runnerID string
+	target   string
+	started  chan struct{}
+	release  chan struct{}
+	mu       sync.Mutex
+	armed    bool
+}
+
+func (s *validationGateStore) WorkflowFindByID(ctx context.Context, id string) (nodestore.WorkflowInterface, error) {
+	workflow, err := s.StoreInterface.WorkflowFindByID(ctx, id)
+	if id != s.target {
+		return workflow, err
+	}
+	holder := ""
+	for _, lease := range mustListLeases(s.leases) {
+		if lease.WorkflowID == id {
+			holder = lease.RunnerID
+		}
+	}
+	s.mu.Lock()
+	arm := !s.armed && holder == s.runnerID
+	if arm {
+		s.armed = true
+		close(s.started)
+	}
+	s.mu.Unlock()
+	if arm {
+		<-s.release
+	}
+	return workflow, err
+}
+
+func mustListLeases(store *fakeLeaseStore) []Lease {
+	leases, err := store.ListLeases()
+	if err != nil {
+		panic(err)
+	}
+	return leases
+}
+
+type validationErrorOnceStore struct {
+	nodestore.StoreInterface
+	leases   *fakeLeaseStore
+	runnerID string
+	target   string
+	mu       sync.Mutex
+	failed   bool
+}
+
+func (s *validationErrorOnceStore) WorkflowFindByID(ctx context.Context, id string) (nodestore.WorkflowInterface, error) {
+	workflow, err := s.StoreInterface.WorkflowFindByID(ctx, id)
+	if id != s.target || err != nil {
+		return workflow, err
+	}
+	holder := ""
+	for _, lease := range mustListLeases(s.leases) {
+		if lease.WorkflowID == id {
+			holder = lease.RunnerID
+		}
+	}
+	s.mu.Lock()
+	fail := !s.failed && holder == s.runnerID
+	if fail {
+		s.failed = true
+	}
+	s.mu.Unlock()
+	if fail {
+		return nil, errors.New("temporary validation read failure")
+	}
+	return workflow, nil
+}
+
+type workflowReadOutageStore struct {
+	nodestore.StoreInterface
+	mu       sync.Mutex
+	outage   bool
+	failed   chan struct{}
+	notified bool
+}
+
+func (s *workflowReadOutageStore) WorkflowFindByID(ctx context.Context, id string) (nodestore.WorkflowInterface, error) {
+	s.mu.Lock()
+	outage := s.outage
+	if outage && !s.notified {
+		s.notified = true
+		close(s.failed)
+	}
+	s.mu.Unlock()
+	if outage {
+		return nil, errors.New("workflow storage outage")
+	}
+	return s.StoreInterface.WorkflowFindByID(ctx, id)
+}
+
+func (s *workflowReadOutageStore) setOutage(outage bool) {
+	s.mu.Lock()
+	s.outage = outage
+	s.mu.Unlock()
+}
+
+type shortValidityLeaseStore struct {
+	*fakeLeaseStore
+	validFor time.Duration
+	mu       sync.Mutex
+	renewals int
+}
+
+func (s *shortValidityLeaseStore) RenewLeaseWithValidity(workflowID, runnerID string, ttl time.Duration) (bool, time.Duration, error) {
+	renewed, _, err := s.fakeLeaseStore.RenewLeaseWithValidity(workflowID, runnerID, ttl)
+	if renewed {
+		s.mu.Lock()
+		s.renewals++
+		s.mu.Unlock()
+		return true, s.validFor, nil
+	}
+	return renewed, 0, err
+}
+
+func (s *shortValidityLeaseStore) renewalCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.renewals
+}
+
 // TestResumeDeployedRestartsDeployedWorkflows simulates a restart: a
 // workflow persisted with deployed=true (as the previous process left
 // it) must come back up when the host calls ResumeDeployed on mount;
@@ -426,6 +577,307 @@ func TestBootRetryLeavesPausedLocalRunAlone(t *testing.T) {
 	countMu.Unlock()
 	if activationsB != 1 {
 		t.Fatalf("runner B activations = %d, want 1", activationsB)
+	}
+}
+
+// TestBootRetryRevalidatesDeployedStateAfterLeaseClaim reproduces the
+// failover stop race: recovery reads the workflow while it is still marked
+// deployed, then the operator persists the stop and the old runner releases
+// the lease. The stale read must not be enough to activate the workflow.
+func TestBootRetryRevalidatesDeployedStateAfterLeaseClaim(t *testing.T) {
+	ctx := context.Background()
+	store := resumeTestStore(t)
+	leases := newFakeLeaseStore()
+	workflowID := "lease-retry-stale-stop"
+
+	workflow := nodestore.NewWorkflow("stale stop").
+		SetID(workflowID).
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal(err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+
+	gated := &workflowFindGateStore{
+		StoreInterface: store,
+		target:         workflowID,
+		started:        make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseHeartbeatInterval = 20 * time.Millisecond
+	errs := engineB.ResumeDeployed(ctx, gated)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+
+	select {
+	case <-gated.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lease-contention retry did not read the workflow")
+	}
+
+	stored, err := store.WorkflowFindByID(ctx, workflowID)
+	if err != nil || stored == nil {
+		t.Fatalf("load stored workflow: %v", err)
+	}
+	stored.SetDeployed(false)
+	if err := store.WorkflowUpdate(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := engineA.StopWorkflow(workflowID); err != nil {
+		t.Fatal(err)
+	}
+	close(gated.release)
+
+	time.Sleep(10 * engineB.LeaseHeartbeatInterval)
+	if status, _ := engineB.GetWorkflowStatus(workflowID); status == "running" {
+		t.Fatal("stale recovery read activated the workflow after it was stopped")
+	}
+	if holder := engineB.LeaseRunner(workflowID); holder != "" {
+		t.Fatalf("aborted recovery left lease held by %q", holder)
+	}
+}
+
+// TestBootRetryAbandonsActivationAfterLeaseExpiry proves validation cannot
+// stretch lease ownership indefinitely: if the storage read outlives the TTL
+// and another runner claims the workflow, the first runner abandons activation
+// instead of running a duplicate copy.
+func TestBootRetryAbandonsActivationAfterLeaseExpiry(t *testing.T) {
+	ctx := context.Background()
+	store := resumeTestStore(t)
+	leases := newFakeLeaseStore()
+	workflowID := "lease-retry-expired-validation"
+
+	workflow := nodestore.NewWorkflow("expired validation").
+		SetID(workflowID).
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal(err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseTTL = 30 * time.Millisecond
+	engineB.LeaseHeartbeatInterval = 10 * time.Millisecond
+	gated := &validationGateStore{
+		StoreInterface: store,
+		leases:         leases,
+		runnerID:       "runner-b",
+		target:         workflowID,
+		started:        make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	errs := engineB.ResumeDeployed(ctx, gated)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+	if err := engineA.StopWorkflow(workflowID); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-gated.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("post-claim validation did not begin")
+	}
+	time.Sleep(2 * engineB.LeaseTTL)
+	held, holder, err := leases.ClaimLease(workflowID, "runner-c", time.Minute)
+	if err != nil || !held {
+		t.Fatalf("runner C could not claim expired lease: held=%v holder=%q err=%v", held, holder, err)
+	}
+	close(gated.release)
+
+	time.Sleep(10 * engineB.LeaseHeartbeatInterval)
+	if status, _ := engineB.GetWorkflowStatus(workflowID); status == "running" {
+		t.Fatal("runner B activated after losing the lease during validation")
+	}
+	if got := engineB.LeaseRunner(workflowID); got != "runner-c" {
+		t.Fatalf("lease holder after abandoned validation = %q, want runner-c", got)
+	}
+}
+
+// TestBootRetryContinuesAfterTemporaryValidationError proves a failed
+// post-claim storage read does not end failover recovery permanently.
+func TestBootRetryContinuesAfterTemporaryValidationError(t *testing.T) {
+	ctx := context.Background()
+	store := resumeTestStore(t)
+	leases := newFakeLeaseStore()
+	workflowID := "lease-retry-validation-error"
+
+	workflow := nodestore.NewWorkflow("validation error").
+		SetID(workflowID).
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal(err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseHeartbeatInterval = 20 * time.Millisecond
+	flaky := &validationErrorOnceStore{
+		StoreInterface: store,
+		leases:         leases,
+		runnerID:       "runner-b",
+		target:         workflowID,
+	}
+	errs := engineB.ResumeDeployed(ctx, flaky)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+	if err := engineA.StopWorkflow(workflowID); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, "recovery after validation error", 2*time.Second, func() bool {
+		status, _ := engineB.GetWorkflowStatus(workflowID)
+		return status == "running" && engineB.LeaseRunner(workflowID) == "runner-b"
+	})
+}
+
+// TestBootRetrySurvivesRenewalAndLookupStorageOutage covers a shared database
+// outage that first breaks post-claim renewal and then the next recovery
+// lookup. Both are transient storage failures, so recovery must remain alive
+// and activate once the database recovers.
+func TestBootRetrySurvivesRenewalAndLookupStorageOutage(t *testing.T) {
+	ctx := context.Background()
+	store := resumeTestStore(t)
+	leases := newFakeLeaseStore()
+	workflowID := "lease-retry-shared-storage-outage"
+
+	workflow := nodestore.NewWorkflow("storage outage").
+		SetID(workflowID).
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal(err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+
+	flakyReads := &workflowReadOutageStore{StoreInterface: store, failed: make(chan struct{})}
+	renewAttempted := make(chan struct{})
+	var closeRenewAttempted sync.Once
+	leases.renewErr = errors.New("temporary lease storage outage")
+	leases.onRenew = func(_, runnerID string) {
+		if runnerID == "runner-b" {
+			closeRenewAttempted.Do(func() {
+				close(renewAttempted)
+				flakyReads.setOutage(true)
+			})
+		}
+	}
+
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseHeartbeatInterval = 20 * time.Millisecond
+	errs := engineB.ResumeDeployed(ctx, flakyReads)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+	if err := engineA.StopWorkflow(workflowID); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-renewAttempted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("post-claim renewal was not attempted")
+	}
+	select {
+	case <-flakyReads.failed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("post-renewal workflow lookup outage was not exercised")
+	}
+
+	leases.mu.Lock()
+	leases.renewErr = nil
+	leases.mu.Unlock()
+	flakyReads.setOutage(false)
+
+	waitForCondition(t, "recovery after shared storage outage", 2*time.Second, func() bool {
+		status, _ := engineB.GetWorkflowStatus(workflowID)
+		return status == "running" && engineB.LeaseRunner(workflowID) == "runner-b"
+	})
+}
+
+// TestBootRetryRejectsRenewalInsideFirstHeartbeatWindow proves a successful
+// renewal write is still not activation ownership when too little of the new
+// lease lifetime remains for the first heartbeat.
+func TestBootRetryRejectsRenewalInsideFirstHeartbeatWindow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := resumeTestStore(t)
+	leases := &shortValidityLeaseStore{fakeLeaseStore: newFakeLeaseStore(), validFor: 20 * time.Millisecond}
+	workflowID := "lease-retry-short-renewal-validity"
+
+	workflow := nodestore.NewWorkflow("short renewal validity").
+		SetID(workflowID).
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal(err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseTTL = 200 * time.Millisecond
+	engineB.LeaseHeartbeatInterval = 100 * time.Millisecond
+	errs := engineB.ResumeDeployed(ctx, store)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+	if err := engineA.StopWorkflow(workflowID); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, "short-validity renewal attempt", 2*time.Second, func() bool {
+		return leases.renewalCount() > 0
+	})
+	time.Sleep(2 * engineB.LeaseHeartbeatInterval)
+	if status, _ := engineB.GetWorkflowStatus(workflowID); status == "running" {
+		t.Fatal("runner B activated a lease without enough validity for its first heartbeat")
 	}
 }
 

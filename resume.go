@@ -9,6 +9,14 @@ import (
 	nodestore "github.com/dracory/nodestore"
 )
 
+var (
+	errWorkflowNoLongerDeployed     = errors.New("workflow is no longer deployed")
+	errWorkflowAlreadyRunning       = errors.New("workflow is already running locally")
+	errWorkflowDeploymentValidation = errors.New("workflow deployment validation failed")
+	errWorkflowLeaseRenewal         = errors.New("workflow lease renewal failed")
+	errWorkflowLeaseClaim           = errors.New("workflow lease claim failed")
+)
+
 // ResumeDeployed re-activates every workflow whose stored deployed
 // flag is set — the boot-time continuation path (durability is a
 // semantic, not a flag). Called in the background by the host on
@@ -39,6 +47,20 @@ func (e *WorkflowEngine) ResumeDeployed(ctx context.Context, store nodestore.Sto
 		}
 	}
 	return errs
+}
+
+// deployWorkflowIfStoredDeployed deploys through the normal activation path,
+// but re-reads the stored workflow after claiming the lease and before
+// registering or activating the run. This closes the failover stop race: the
+// row read before waiting on the lease may predate an operator stop.
+func (e *WorkflowEngine) deployWorkflowIfStoredDeployed(ctx context.Context, store nodestore.StoreInterface, workflow nodestore.WorkflowInterface, input nodestore.MessageInterface) (string, error) {
+	return e.deployWorkflowWithValidation(ctx, workflow, input, DeployFull, func(ctx context.Context, workflowID string) (bool, error) {
+		current, err := store.WorkflowFindByID(ctx, workflowID)
+		if err != nil {
+			return false, err
+		}
+		return current != nil && current.GetDeployed(), nil
+	})
 }
 
 // workflowRecoveryState reports whether a run is already registered locally
@@ -96,7 +118,10 @@ func (e *WorkflowEngine) startLeaseContentionRetry(ctx context.Context, store no
 			}
 
 			workflow, err := store.WorkflowFindByID(ctx, workflowID)
-			if err != nil || workflow == nil || !workflow.GetDeployed() {
+			if err != nil {
+				continue
+			}
+			if workflow == nil || !workflow.GetDeployed() {
 				return
 			}
 			registered, starting := e.workflowRecoveryState(workflowID)
@@ -106,8 +131,10 @@ func (e *WorkflowEngine) startLeaseContentionRetry(ctx context.Context, store no
 			if starting {
 				continue
 			}
-			if _, err := e.DeployWorkflow(ctx, workflow, nodestore.NewMessage().SetTimestamp(time.Now())); err == nil {
+			if _, err := e.deployWorkflowIfStoredDeployed(ctx, store, workflow, nodestore.NewMessage().SetTimestamp(time.Now())); err == nil {
 				return
+			} else if errors.Is(err, errWorkflowDeploymentValidation) || errors.Is(err, errWorkflowLeaseRenewal) || errors.Is(err, errWorkflowLeaseClaim) {
+				continue
 			} else if !errors.Is(err, ErrWorkflowLeaseHeld) {
 				return
 			}
