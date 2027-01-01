@@ -280,8 +280,8 @@ func TestSubmitAuthChallengePolicy(t *testing.T) {
 	}
 	resp = requireHTTPResponse(t, resp, err)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d", resp.StatusCode)
 	}
 	if got := resp.Header.Get("WWW-Authenticate"); got != "" {
 		t.Fatalf("unexpected WWW-Authenticate challenge: %q", got)
