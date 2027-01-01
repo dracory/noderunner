@@ -487,12 +487,16 @@ func componentEnvValue(v interface{}, typ string, allowOSEnv bool) interface{} {
 	return v
 }
 
+// componentIDRefKeys are the Data keys that can carry references to
+// other nodes: link/catch references plus configuration-node references
+// such as mqtt broker/tls, websocket server/client, and legacy mysql
+// mydb. Values that are not internal node ids pass through unchanged.
+var componentIDRefKeys = []string{"links", "nodes", "link", "broker", "tls", "server", "client", "mydb"}
+
 // remapComponentIDRefs rewrites node references inside a copied node's
-// Data so ids pointing at internal nodes follow the instance
-// namespace: catch/status/complete "nodes" lists, linkOut "links" and
-// linkCall "link".
+// Data so ids pointing at internal nodes follow the instance namespace.
 func remapComponentIDRefs(data map[string]interface{}, idMap map[string]string) {
-	for _, key := range []string{"links", "nodes"} {
+	for _, key := range componentIDRefKeys {
 		raw, ok := data[key]
 		if !ok {
 			continue
@@ -515,6 +519,15 @@ func remapComponentIDRefs(data map[string]interface{}, idMap map[string]string) 
 				}
 			}
 		case string:
+			// Scalar references are exact ids and may themselves contain commas.
+			// List-valued fields keep comma splitting; entries containing commas
+			// must use array form so they can be matched exactly per entry.
+			if isScalarComponentIDRef(key) {
+				if mapped, hit := idMap[v]; hit {
+					data[key] = mapped
+				}
+				continue
+			}
 			parts := strings.Split(v, ",")
 			for i, p := range parts {
 				if mapped, hit := idMap[strings.TrimSpace(p)]; hit {
@@ -524,10 +537,14 @@ func remapComponentIDRefs(data map[string]interface{}, idMap map[string]string) 
 			data[key] = strings.Join(parts, ",")
 		}
 	}
-	if s, ok := data["link"].(string); ok {
-		if mapped, hit := idMap[s]; hit {
-			data["link"] = mapped
-		}
+}
+
+func isScalarComponentIDRef(key string) bool {
+	switch key {
+	case "link", "broker", "tls", "server", "client", "mydb":
+		return true
+	default:
+		return false
 	}
 }
 

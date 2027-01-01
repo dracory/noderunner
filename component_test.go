@@ -317,6 +317,137 @@ func TestNodeREDImportRuns(t *testing.T) {
 	}
 }
 
+// TestExpandComponentsRemapsInnerMySQLConfigRef verifies configuration
+// nodes stored inside a component remain connected after expansion: the
+// copied mysql node must reference the copied namespaced MySQLdatabase
+// node, not the template's unprefixed id.
+func TestExpandComponentsRemapsInnerMySQLConfigRef(t *testing.T) {
+	workflow := nodestore.NewWorkflow("Component MySQL Refs").SetID("test-component-mysql-refs").SetNodes([]nodestore.NodeInterface{
+		componentDefNode(
+			"defMySQL", "Query",
+			nil, nil, nil,
+			[]interface{}{
+				map[string]interface{}{
+					"id":   "cfg",
+					"type": "MySQLdatabase",
+					"data": map[string]interface{}{"host": "db.example.com"},
+				},
+				map[string]interface{}{
+					"id":   "query",
+					"type": "mysql",
+					"data": map[string]interface{}{"mydb": "cfg"},
+				},
+			},
+			nil,
+		),
+		nodestore.NewNode("inst", "component:defMySQL").SetData(map[string]interface{}{}),
+	})
+
+	if err := ExpandComponents(workflow, false); err != nil {
+		t.Fatalf("ExpandComponents: %v", err)
+	}
+	query, ok := findNodeByID(workflow, "inst/query")
+	if !ok {
+		t.Fatalf("expanded query node missing; nodes=%+v", workflow.GetNodes())
+	}
+	if got := query.GetData()["mydb"]; got != "inst/cfg" {
+		t.Fatalf("mydb = %#v, want namespaced inst/cfg", got)
+	}
+	if _, ok := findNodeByID(workflow, "inst/cfg"); !ok {
+		t.Fatal("expanded MySQLdatabase config node missing")
+	}
+}
+
+func TestExpandComponentsCommaListsKeepIndividualSources(t *testing.T) {
+	workflow := nodestore.NewWorkflow("Component Comma Lists").SetID("test-component-comma-lists").SetNodes([]nodestore.NodeInterface{
+		componentDefNode(
+			"defCommaList", "CommaList",
+			nil, nil, nil,
+			[]interface{}{
+				map[string]interface{}{"id": "read", "type": "function", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "reply", "type": "function", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "read,reply", "type": "function", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "catch", "type": "catch", "data": map[string]interface{}{"scope": "selected", "nodes": "read,reply"}},
+			},
+			nil,
+		),
+		nodestore.NewNode("inst", "component:defCommaList").SetData(map[string]interface{}{}),
+	})
+
+	if err := ExpandComponents(workflow, false); err != nil {
+		t.Fatalf("ExpandComponents: %v", err)
+	}
+	catchNode, ok := findNodeByID(workflow, "inst/catch")
+	if !ok {
+		t.Fatalf("expanded catch node missing; nodes=%+v", workflow.GetNodes())
+	}
+	if got := catchNode.GetData()["nodes"]; got != "inst/read,inst/reply" {
+		t.Fatalf("nodes = %#v, want comma list entries remapped individually", got)
+	}
+}
+
+func findNodeByID(workflow nodestore.WorkflowInterface, id string) (nodestore.NodeInterface, bool) {
+	for _, node := range workflow.GetNodes() {
+		if node.GetID() == id {
+			return node, true
+		}
+	}
+	return nil, false
+}
+
+func TestExpandComponentsExactMatchBeforeCommaSplit(t *testing.T) {
+	workflow := nodestore.NewWorkflow("Component Comma Refs").SetID("test-component-comma-refs").SetNodes([]nodestore.NodeInterface{
+		componentDefNode(
+			"defComma", "Comma",
+			nil, nil, nil,
+			[]interface{}{
+				map[string]interface{}{"id": "read,reply", "type": "linkIn", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "call", "type": "linkCall", "data": map[string]interface{}{"link": "read,reply"}},
+			},
+			nil,
+		),
+		nodestore.NewNode("inst", "component:defComma").SetData(map[string]interface{}{}),
+	})
+
+	if err := ExpandComponents(workflow, false); err != nil {
+		t.Fatalf("ExpandComponents: %v", err)
+	}
+	call, ok := findNodeByID(workflow, "inst/call")
+	if !ok {
+		t.Fatalf("expanded link call missing; nodes=%+v", workflow.GetNodes())
+	}
+	if got := call.GetData()["link"]; got != "inst/read,reply" {
+		t.Fatalf("link = %#v, want exact comma-containing id remapped", got)
+	}
+}
+
+func TestExpandComponentsScalarCommaRefDoesNotSplit(t *testing.T) {
+	workflow := nodestore.NewWorkflow("Component Scalar Comma Ref").SetID("test-component-scalar-comma-ref").SetNodes([]nodestore.NodeInterface{
+		componentDefNode(
+			"defScalarComma", "ScalarComma",
+			nil, nil, nil,
+			[]interface{}{
+				map[string]interface{}{"id": "read", "type": "function", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "reply", "type": "function", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "query", "type": "mysql", "data": map[string]interface{}{"mydb": "read,reply"}},
+			},
+			nil,
+		),
+		nodestore.NewNode("inst", "component:defScalarComma").SetData(map[string]interface{}{}),
+	})
+
+	if err := ExpandComponents(workflow, false); err != nil {
+		t.Fatalf("ExpandComponents: %v", err)
+	}
+	query, ok := findNodeByID(workflow, "inst/query")
+	if !ok {
+		t.Fatalf("expanded query node missing; nodes=%+v", workflow.GetNodes())
+	}
+	if got := query.GetData()["mydb"]; got != "read,reply" {
+		t.Fatalf("mydb = %#v, want unmatched scalar id preserved without comma splitting", got)
+	}
+}
+
 // TestComponentRecursiveRejected documents the v1 boundary: a component
 // that contains an instance of itself fails deploy with a clear error
 // instead of expanding forever. Non-recursive nesting works.
