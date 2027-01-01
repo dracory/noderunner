@@ -76,6 +76,13 @@ func (e *WorkflowEngine) HTTPAuthChallengeAllowed(r *http.Request) bool {
 	return e.HTTPAuthChallengePolicy(r)
 }
 
+// RedactedHTTPRequestCookieNames implements nodebase's optional cookie
+// redaction seam. A copy is returned so node execution cannot mutate the
+// engine configuration slice.
+func (e *WorkflowEngine) RedactedHTTPRequestCookieNames() []string {
+	return append([]string(nil), e.RedactedHTTPRequestCookies...)
+}
+
 // ResolvedContextStore resolves the store backing function-node context: the
 // configured persistent store, or a lazily created process-local
 // in-memory store when none is wired (context then survives

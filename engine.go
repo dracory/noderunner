@@ -138,6 +138,12 @@ type WorkflowEngine struct {
 	// over TLS or a trusted proxy hop can return false for plaintext requests
 	// so clients are not prompted to send reusable credentials unencrypted.
 	HTTPAuthChallengePolicy func(r *http.Request) bool
+	// RedactedHTTPRequestCookies names credential-bearing cookies that
+	// HTTP-serving nodes must omit from workflow message metadata. Exact-name
+	// redaction prevents a reusable host session cookie from becoming flow
+	// data while preserving unrelated cookies for flows that inspect them.
+	// Wired in main by the consuming application.
+	RedactedHTTPRequestCookies []string
 	// nodebase.HTTPRouter is the optional shared-listener seam (see
 	// http_router.go): when installed, httpTrigger/submitIn nodes
 	// configured with listener "main" mount their route on the host's
