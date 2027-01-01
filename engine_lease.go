@@ -239,7 +239,7 @@ func (e *WorkflowEngine) recheckWorkflowLease(workflowID string) {
 	}
 	if !ok {
 		e.EmitEvent(workflowID, "", "", "warn", "workflow lease lost — stopping local execution")
-		_, _ = e.stopWorkflow(workflowID, generation, true)
+		_, _ = e.stopWorkflow(workflowID, generation, true, false)
 	}
 }
 
@@ -295,7 +295,7 @@ func (e *WorkflowEngine) heartbeatTick() {
 			// redeploy registered while this stop was waiting, its fresh
 			// lease must not be released as collateral damage.
 			e.EmitEvent(id, "", "", "warn", "workflow lease lost — stopping local execution")
-			stopped, _ := e.stopWorkflow(id, generation, true)
+			stopped, _ := e.stopWorkflow(id, generation, true, false)
 			if stopped {
 				lost++
 			}

@@ -362,13 +362,14 @@ func (e *WorkflowEngine) GetNode(id string) (nodebase.NodeExecutor, bool) {
 }
 
 // deployTimeout bounds how long DeployWorkflow waits for activation
-// (e.g. an mqttIn subscribe).
-const deployTimeout = 30 * time.Second
+// (e.g. an mqttIn subscribe). It is a package variable so tests can
+// shorten the timeout without slowing the suite down.
+var deployTimeout = 30 * time.Second
 
 // ExecuteWorkflow starts a workflow; activation runs in the background.
 // Use DeployWorkflow when the caller needs the activation outcome.
 func (e *WorkflowEngine) ExecuteWorkflow(ctx context.Context, workflow nodestore.WorkflowInterface, input nodestore.MessageInterface) (string, error) {
-	id, _, err := e.startRun(ctx, workflow, input, DeployFull)
+	id, _, _, err := e.startRun(ctx, workflow, input, DeployFull)
 	return id, err
 }
 
@@ -394,7 +395,7 @@ func (e *WorkflowEngine) DeployWorkflowPartial(ctx context.Context, workflow nod
 
 // deployWorkflow implements DeployWorkflow for the chosen mode.
 func (e *WorkflowEngine) deployWorkflow(ctx context.Context, workflow nodestore.WorkflowInterface, input nodestore.MessageInterface, mode DeployMode) (string, error) {
-	id, activated, err := e.startRun(ctx, workflow, input, mode)
+	id, gen, activated, err := e.startRun(ctx, workflow, input, mode)
 	if err != nil {
 		return "", err
 	}
@@ -404,7 +405,18 @@ func (e *WorkflowEngine) deployWorkflow(ctx context.Context, workflow nodestore.
 			return "", aerr
 		}
 		return id, nil
+	case <-ctx.Done():
+		// A caller-cancelled deployment must not finish activating later,
+		// for the same reason a timed-out deployment must not: the caller
+		// receives an error and does not persist the deployed flag.
+		_, _ = e.stopWorkflow(id, gen, true, true)
+		return "", fmt.Errorf("workflow %s activation canceled: %w", id, ctx.Err())
 	case <-time.After(deployTimeout):
+		// The caller will treat the deployment as failed and will not persist
+		// its deployed flag. Roll the run back before returning so activation
+		// cannot finish later and leave routes or listeners online without
+		// being eligible for restart recovery.
+		_, _ = e.stopWorkflow(id, gen, true, true)
 		return "", fmt.Errorf("workflow %s activation timed out", id)
 	}
 }
@@ -449,14 +461,15 @@ func (e *WorkflowEngine) pauseLock(workflowID string) *sync.Mutex {
 }
 
 // startRun registers a new run and starts its activation in the
-// background, returning a channel that receives the activation result.
+// background, returning its generation and a channel that receives the
+// activation result.
 // With mode == DeployPartial and a flow already running, the incoming
 // expanded graph is diffed against the stored one: unchanged stoppers
 // stay live, only dirty node IDs are activated, and per-node state and
 // statuses survive for untouched nodebase.
-func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.WorkflowInterface, input nodestore.MessageInterface, mode DeployMode) (string, <-chan error, error) {
+func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.WorkflowInterface, input nodestore.MessageInterface, mode DeployMode) (string, int64, <-chan error, error) {
 	if workflow == nil {
-		return "", nil, errors.New("cannot run a nil workflow")
+		return "", 0, nil, errors.New("cannot run a nil workflow")
 	}
 	// Expand component instances into namespaced internal node copies
 	// before the run registers — the stored flow, statuses and node
@@ -466,7 +479,7 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 	// expanded graph back to storage.
 	expanded := cloneWorkflow(workflow)
 	if err := ExpandComponents(expanded, e.AllowOSEnv); err != nil {
-		return "", nil, fmt.Errorf("component expansion: %w", err)
+		return "", 0, nil, fmt.Errorf("component expansion: %w", err)
 	}
 	workflow = expanded
 
@@ -478,7 +491,7 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 	if e.CredentialsProvider != nil {
 		creds, err := e.CredentialsProvider(ctx, workflow.GetID())
 		if err != nil {
-			return "", nil, fmt.Errorf("credential injection: %w", err)
+			return "", 0, nil, fmt.Errorf("credential injection: %w", err)
 		}
 		// Deep clone first — the shallow run clone shares node data
 		// maps with the caller's stored document, and injection
@@ -507,7 +520,7 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 		if recheck {
 			go e.recheckWorkflowLease(workflow.GetID())
 		}
-		return "", nil, err
+		return "", 0, nil, err
 	}
 	e.clearLeaseRecheck(workflow.GetID())
 	e.startLeaseHeartbeat()
@@ -631,23 +644,25 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 	activated := make(chan error, 1)
 	go e.executeWorkflow(ctx, workflow, input, activated, gen, activateOnly, deployMu, pausedMemoryResume)
 
-	return workflow.GetID(), activated, nil
+	return workflow.GetID(), gen, activated, nil
 }
 
 // StopWorkflow stops a running workflow. Stop is terminal for the pause
 // lifecycle too: the runtime gate and memory-only pause backlog are cleared;
 // durable inbox rows remain persisted for a future deploy.
 func (e *WorkflowEngine) StopWorkflow(workflowID string) error {
-	_, err := e.stopWorkflow(workflowID, 0, false)
+	_, err := e.stopWorkflow(workflowID, 0, false, false)
 	return err
 }
 
 // stopWorkflow implements StopWorkflow. When checkGeneration is true, the
 // stop is abandoned if the workflow's run generation advanced after the
-// caller snapshot: a lease renewal failure belonging to the old run must not
-// cancel a replacement that already claimed a fresh lease. The boolean says
-// whether the stop proceeded for the snapshotted generation.
-func (e *WorkflowEngine) stopWorkflow(workflowID string, expectedGeneration int64, checkGeneration bool) (bool, error) {
+// caller snapshot: a lease renewal failure or activation rollback belonging
+// to the old run must not cancel a replacement that already claimed a fresh
+// lease. preservePauseBacklog distinguishes activation rollback from an
+// operator stop, which remains terminal for the memory-only pause backlog.
+// The boolean says whether the stop proceeded for the snapshotted generation.
+func (e *WorkflowEngine) stopWorkflow(workflowID string, expectedGeneration int64, checkGeneration bool, preservePauseBacklog bool) (bool, error) {
 	// Copy state and clear the maps under the lock, but stop stoppers
 	// AFTER releasing it — a stopper's Shutdown can take seconds (e.g.
 	// the httpTrigger's 5s drain), and holding runMu through that
@@ -669,8 +684,10 @@ func (e *WorkflowEngine) stopWorkflow(workflowID string, expectedGeneration int6
 		flow.SetPaused(false)
 	}
 	delete(e.paused, workflowID)
-	delete(e.pausedRowIDs, workflowID)
-	delete(e.pausedMemory, workflowID)
+	if !preservePauseBacklog {
+		delete(e.pausedRowIDs, workflowID)
+		delete(e.pausedMemory, workflowID)
+	}
 	delete(e.stoppers, workflowID)
 	delete(e.flows, workflowID)
 	delete(e.states, workflowID)
