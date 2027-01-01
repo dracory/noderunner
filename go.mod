@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/coder/websocket v1.8.17
 	github.com/dracory/entitystore v1.29.2
-	github.com/dracory/nodebase v0.37.1-0.20270101224035-aa3f58641428
+	github.com/dracory/nodebase v0.37.1-0.20270101232045-b90310c0141c
 	github.com/dracory/nodestore v0.38.0
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/emersion/go-imap v1.2.1
@@ -27,7 +27,7 @@ require (
 	github.com/cbroglie/mustache v1.4.2 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dlclark/regexp2/v2 v2.20.0 // indirect
-	github.com/dop251/goja v0.0.0-20270101223229-d7dc9c6c7c9a // indirect
+	github.com/dop251/goja v0.0.0-20270101231914-ac483033daac // indirect
 	github.com/dracory/dataobject v1.8.1 // indirect
 	github.com/dracory/llm v1.10.0 // indirect
 	github.com/dracory/neat v0.71.0 // indirect
