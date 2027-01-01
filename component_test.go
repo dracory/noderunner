@@ -358,6 +358,34 @@ func TestExpandComponentsRemapsInnerMySQLConfigRef(t *testing.T) {
 	}
 }
 
+func TestExpandComponentsCommaListsKeepIndividualSources(t *testing.T) {
+	workflow := nodestore.NewWorkflow("Component Comma Lists").SetID("test-component-comma-lists").SetNodes([]nodestore.NodeInterface{
+		componentDefNode(
+			"defCommaList", "CommaList",
+			nil, nil, nil,
+			[]interface{}{
+				map[string]interface{}{"id": "read", "type": "function", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "reply", "type": "function", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "read,reply", "type": "function", "data": map[string]interface{}{}},
+				map[string]interface{}{"id": "catch", "type": "catch", "data": map[string]interface{}{"scope": "selected", "nodes": "read,reply"}},
+			},
+			nil,
+		),
+		nodestore.NewNode("inst", "component:defCommaList").SetData(map[string]interface{}{}),
+	})
+
+	if err := ExpandComponents(workflow, false); err != nil {
+		t.Fatalf("ExpandComponents: %v", err)
+	}
+	catchNode, ok := findNodeByID(workflow, "inst/catch")
+	if !ok {
+		t.Fatalf("expanded catch node missing; nodes=%+v", workflow.GetNodes())
+	}
+	if got := catchNode.GetData()["nodes"]; got != "inst/read,inst/reply" {
+		t.Fatalf("nodes = %#v, want comma list entries remapped individually", got)
+	}
+}
+
 func findNodeByID(workflow nodestore.WorkflowInterface, id string) (nodestore.NodeInterface, bool) {
 	for _, node := range workflow.GetNodes() {
 		if node.GetID() == id {

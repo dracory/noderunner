@@ -519,11 +519,14 @@ func remapComponentIDRefs(data map[string]interface{}, idMap map[string]string) 
 				}
 			}
 		case string:
-			// A complete-string match wins first: ids may themselves contain
-			// commas, while unmatched strings are legacy comma-separated lists.
-			if mapped, hit := idMap[v]; hit {
-				data[key] = mapped
-				continue
+			// Scalar references are exact ids and may themselves contain commas.
+			// List-valued fields keep comma splitting; entries containing commas
+			// must use array form so they can be matched exactly per entry.
+			if isScalarComponentIDRef(key) {
+				if mapped, hit := idMap[v]; hit {
+					data[key] = mapped
+					continue
+				}
 			}
 			parts := strings.Split(v, ",")
 			for i, p := range parts {
@@ -533,6 +536,15 @@ func remapComponentIDRefs(data map[string]interface{}, idMap map[string]string) 
 			}
 			data[key] = strings.Join(parts, ",")
 		}
+	}
+}
+
+func isScalarComponentIDRef(key string) bool {
+	switch key {
+	case "link", "broker", "tls", "server", "client", "mydb":
+		return true
+	default:
+		return false
 	}
 }
 
