@@ -520,6 +520,16 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 	// registration below atomic relative to StopWorkflow.
 	lifecycleMu := e.lifecycleLock(workflow.GetID())
 	lifecycleMu.Lock()
+	if validateDeployment != nil {
+		e.runMu.Lock()
+		_, alreadyRunning := e.running[workflow.GetID()]
+		e.runMu.Unlock()
+		if alreadyRunning {
+			lifecycleMu.Unlock()
+			deployMu.Unlock()
+			return "", 0, nil, errWorkflowAlreadyRunning
+		}
+	}
 	if err := e.claimLease(workflow.GetID()); err != nil {
 		recheck := e.consumeLeaseRecheck(workflow.GetID())
 		lifecycleMu.Unlock()
@@ -536,13 +546,28 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 			e.releaseLease(workflow.GetID())
 			lifecycleMu.Unlock()
 			deployMu.Unlock()
-			return "", 0, nil, fmt.Errorf("validate workflow deployment: %w", err)
+			return "", 0, nil, fmt.Errorf("%w: %v", errWorkflowDeploymentValidation, err)
 		}
 		if !valid {
 			e.releaseLease(workflow.GetID())
 			lifecycleMu.Unlock()
 			deployMu.Unlock()
 			return "", 0, nil, errWorkflowNoLongerDeployed
+		}
+		if e.LeaseStore != nil {
+			owned, err := e.LeaseStore.RenewLease(workflow.GetID(), e.runnerID(), e.leaseTTL())
+			if err != nil {
+				e.releaseLease(workflow.GetID())
+				lifecycleMu.Unlock()
+				deployMu.Unlock()
+				return "", 0, nil, fmt.Errorf("%w: %v", errWorkflowLeaseRenewal, err)
+			}
+			if !owned {
+				e.releaseLease(workflow.GetID())
+				lifecycleMu.Unlock()
+				deployMu.Unlock()
+				return "", 0, nil, fmt.Errorf("workflow lease lost before activation: %w", ErrWorkflowLeaseHeld)
+			}
 		}
 	}
 	e.startLeaseHeartbeat()

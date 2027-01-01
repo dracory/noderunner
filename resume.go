@@ -9,7 +9,12 @@ import (
 	nodestore "github.com/dracory/nodestore"
 )
 
-var errWorkflowNoLongerDeployed = errors.New("workflow is no longer deployed")
+var (
+	errWorkflowNoLongerDeployed     = errors.New("workflow is no longer deployed")
+	errWorkflowAlreadyRunning       = errors.New("workflow is already running locally")
+	errWorkflowDeploymentValidation = errors.New("workflow deployment validation failed")
+	errWorkflowLeaseRenewal         = errors.New("workflow lease renewal failed")
+)
 
 // ResumeDeployed re-activates every workflow whose stored deployed
 // flag is set — the boot-time continuation path (durability is a
@@ -124,6 +129,8 @@ func (e *WorkflowEngine) startLeaseContentionRetry(ctx context.Context, store no
 			}
 			if _, err := e.deployWorkflowIfStoredDeployed(ctx, store, workflow, nodestore.NewMessage().SetTimestamp(time.Now())); err == nil {
 				return
+			} else if errors.Is(err, errWorkflowDeploymentValidation) || errors.Is(err, errWorkflowLeaseRenewal) {
+				continue
 			} else if !errors.Is(err, ErrWorkflowLeaseHeld) {
 				return
 			}
