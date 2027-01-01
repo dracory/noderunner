@@ -10,6 +10,14 @@ import (
 // through the downstream wiring of its target linkIn:
 // inject -> linkOut(links=[in1]); linkIn(in1) -> log.
 func TestLinkOutToLinkIn(t *testing.T) {
+	testLinkOutToLinkIn(t, 0)
+}
+
+func TestLinkOutToLinkInWithSingleInflightSlot(t *testing.T) {
+	testLinkOutToLinkIn(t, 1)
+}
+
+func testLinkOutToLinkIn(t *testing.T, maxInflight int) {
 	workflow := &Workflow{
 		ID:   "test-linkout-flow",
 		Name: "LinkOut Flow",
@@ -48,6 +56,7 @@ func TestLinkOutToLinkIn(t *testing.T) {
 	}
 
 	engine := NewEngine()
+	engine.MaxInflightTraversals = maxInflight
 	if _, err := engine.ExecuteWorkflow(context.Background(), workflow, nil); err != nil {
 		t.Fatalf("deploy failed: %v", err)
 	}
