@@ -254,6 +254,40 @@ func TestSubmitAuth(t *testing.T) {
 	}
 }
 
+// TestSubmitAuthChallengePolicy — the engine's challenge policy is passed
+// through nodebase so hosts can suppress a Basic prompt on unsafe transports.
+func TestSubmitAuthChallengePolicy(t *testing.T) {
+	engine := NewEngine()
+	engine.HTTPAuthenticator = func(r *http.Request) (string, bool) {
+		return "", false
+	}
+	engine.HTTPAuthChallengePolicy = func(r *http.Request) bool {
+		return false
+	}
+	port := freePort(t)
+	wf := submitWorkflow(t, "test-submit-auth-challenge", "/submit", port, map[string]interface{}{"auth": "admin"})
+
+	if _, err := engine.ExecuteWorkflow(context.Background(), wf, nil); err != nil {
+		t.Fatalf("deploy failed: %v", err)
+	}
+	defer func() { _ = engine.StopWorkflow(wf.ID) }()
+	waitForListener(t, port, 5*time.Second)
+
+	body, ct := multipartBody(t, "a.txt", "text/plain", []byte("a"))
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/submit", port), ct, body)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	resp = requireHTTPResponse(t, resp, err)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("WWW-Authenticate"); got != "" {
+		t.Fatalf("unexpected WWW-Authenticate challenge: %q", got)
+	}
+}
+
 // TestSubmitOversize — an upload larger than maxSize is rejected with
 // a 413 and a clear error.
 func TestSubmitOversize(t *testing.T) {

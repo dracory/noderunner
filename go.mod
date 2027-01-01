@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/coder/websocket v1.8.17
 	github.com/dracory/entitystore v1.29.2
-	github.com/dracory/nodebase v0.32.1
+	github.com/dracory/nodebase v0.34.0
 	github.com/dracory/nodestore v0.34.0
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/emersion/go-imap v1.2.1
