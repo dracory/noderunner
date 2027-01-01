@@ -3,6 +3,7 @@ package noderunner_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dracory/entitystore"
+	"github.com/dracory/nodebase"
 	_ "modernc.org/sqlite"
 
 	_ "github.com/dracory/nodebase/builtin"
@@ -222,6 +224,268 @@ func TestResumeDrainsDurableInbox(t *testing.T) {
 	}
 	if got := durable.count(); got != 0 {
 		t.Fatalf("durable row was not acked on delivery; %d row(s) left", got)
+	}
+}
+
+type leaseHandoffStopperNode struct {
+	*nodebase.BaseNode
+	stopStarted chan struct{}
+	releaseStop chan struct{}
+	blocking    bool
+	stopOnce    sync.Once
+}
+
+func (n *leaseHandoffStopperNode) Execute(ctx context.Context, input nodestore.MessageInterface) (nodestore.MessageInterface, error) {
+	return input, nil
+}
+
+func (n *leaseHandoffStopperNode) Stop() error {
+	if !n.blocking {
+		return nil
+	}
+	n.stopOnce.Do(func() { close(n.stopStarted) })
+	<-n.releaseStop
+	return nil
+}
+
+func waitForCondition(t *testing.T, what string, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestLeaseHeldThroughStopperTeardown keeps a same-host replacement from
+// treating the lease as available while the outgoing runner's listeners are
+// still draining. Before the final release, the retrying replacement must
+// remain offline even though it polls for the lease.
+func TestLeaseHeldThroughStopperTeardown(t *testing.T) {
+	ctx := context.Background()
+	store := resumeTestStore(t)
+	leases := newFakeLeaseStore()
+	workflowID := "lease-teardown-handoff"
+
+	var factoryMu sync.Mutex
+	var stoppers []*leaseHandoffStopperNode
+	factory := func(node Node, _ *Engine) (NodeExecutor, error) {
+		factoryMu.Lock()
+		defer factoryMu.Unlock()
+		stopper := &leaseHandoffStopperNode{
+			BaseNode:    nodebase.NewBaseNode(nodestore.NewNode(node.ID, node.Type)),
+			stopStarted: make(chan struct{}),
+			releaseStop: make(chan struct{}),
+			blocking:    len(stoppers) == 0,
+		}
+		stoppers = append(stoppers, stopper)
+		return stopper, nil
+	}
+	workflow := nodestore.NewWorkflow("teardown handoff").
+		SetID(workflowID).
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{
+			nodestore.NewNode("listener", "lease-teardown-stopper-test"),
+		})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal(err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if err := engineA.RegisterNodeType("lease-teardown-stopper-test", factory); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseHeartbeatInterval = 20 * time.Millisecond
+	if err := engineB.RegisterNodeType("lease-teardown-stopper-test", factory); err != nil {
+		t.Fatal(err)
+	}
+	errs := engineB.ResumeDeployed(ctx, store)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- engineA.StopWorkflow(workflowID) }()
+	factoryMu.Lock()
+	first := stoppers[0]
+	factoryMu.Unlock()
+	select {
+	case <-first.stopStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("outgoing stopper did not begin teardown")
+	}
+
+	// Let several replacement retries run while teardown is blocked. The
+	// lease must remain with the outgoing runner until its listener closes.
+	time.Sleep(3 * engineB.LeaseHeartbeatInterval)
+	if got := engineB.LeaseRunner(workflowID); got != "runner-a" {
+		t.Fatalf("lease holder during teardown = %q, want runner-a", got)
+	}
+	if status, _ := engineB.GetWorkflowStatus(workflowID); status == "running" {
+		t.Fatal("replacement activated while outgoing stopper was still draining")
+	}
+
+	close(first.releaseStop)
+	if err := <-stopDone; err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, "replacement handoff", 2*time.Second, func() bool {
+		status, _ := engineB.GetWorkflowStatus(workflowID)
+		return status == "running" && engineB.LeaseRunner(workflowID) == "runner-b"
+	})
+}
+
+// TestBootRetryLeavesPausedLocalRunAlone proves recovery is deploy-if-absent:
+// a workflow already registered locally keeps its paused delivery gate instead
+// of being fully redeployed by a stale lease-contention retry.
+func TestBootRetryLeavesPausedLocalRunAlone(t *testing.T) {
+	ctx := context.Background()
+	store := resumeTestStore(t)
+	leases := newFakeLeaseStore()
+	workflowID := "lease-retry-paused"
+
+	var countMu sync.Mutex
+	countA, countB := 0, 0
+	factory := func(counter *int) func(Node, *Engine) (NodeExecutor, error) {
+		return func(node Node, _ *Engine) (NodeExecutor, error) {
+			countMu.Lock()
+			*counter++
+			countMu.Unlock()
+			return &leaseHandoffStopperNode{BaseNode: nodebase.NewBaseNode(nodestore.NewNode(node.ID, node.Type))}, nil
+		}
+	}
+	stored := nodestore.NewWorkflow("retry paused").
+		SetID(workflowID).
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{
+			nodestore.NewNode("listener", "lease-retry-stopper-test"),
+		})
+	if err := store.WorkflowCreate(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if err := engineA.RegisterNodeType("lease-retry-stopper-test", factory(&countA)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engineA.DeployWorkflow(ctx, stored, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseHeartbeatInterval = 150 * time.Millisecond
+	if err := engineB.RegisterNodeType("lease-retry-stopper-test", factory(&countB)); err != nil {
+		t.Fatal(err)
+	}
+	errs := engineB.ResumeDeployed(ctx, store)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+	if err := engineA.StopWorkflow(workflowID); err != nil {
+		t.Fatal(err)
+	}
+
+	pausedLocal := nodestore.NewWorkflow("retry paused").
+		SetID(workflowID).
+		SetPaused(true).
+		SetNodes([]nodestore.NodeInterface{
+			nodestore.NewNode("listener", "lease-retry-stopper-test"),
+		})
+	if _, err := engineB.DeployWorkflow(ctx, pausedLocal, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := engineB.GetWorkflowStatus(workflowID); status != "paused" {
+		t.Fatalf("status after operator paused deploy = %q, want paused", status)
+	}
+
+	// Old recovery treated paused as absent and redeployed the persisted
+	// unpaused document. After several retry ticks the local paused run must
+	// still be the only runner-B activation.
+	time.Sleep(2 * engineB.LeaseHeartbeatInterval)
+	if status, _ := engineB.GetWorkflowStatus(workflowID); status != "paused" {
+		t.Fatalf("status after boot retries = %q, want paused", status)
+	}
+	countMu.Lock()
+	activationsB := countB
+	countMu.Unlock()
+	if activationsB != 1 {
+		t.Fatalf("runner B activations = %d, want 1", activationsB)
+	}
+}
+
+// TestResumeDeployedRetriesAfterLeaseRelease covers runner replacement:
+// runner B can boot while runner A still owns the workflow lease. The
+// initial resume reports contention, but B must retry and activate the
+// persisted deployed workflow after A releases the lease instead of
+// leaving it offline until B restarts.
+func TestResumeDeployedRetriesAfterLeaseRelease(t *testing.T) {
+	ctx := context.Background()
+	store := resumeTestStore(t)
+	leases := newFakeLeaseStore()
+
+	workflow := nodestore.NewWorkflow("lease-handoff").
+		SetID("lease-handoff").
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatalf("create workflow: %v", err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatalf("runner A deploy: %v", err)
+	}
+
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseHeartbeatInterval = 20 * time.Millisecond
+	errs := engineB.ResumeDeployed(ctx, store)
+	if len(errs) != 1 {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+	if !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume error = %v, want ErrWorkflowLeaseHeld", errs[0])
+	}
+	if status, _ := engineB.GetWorkflowStatus("lease-handoff"); status == "running" {
+		t.Fatal("runner B unexpectedly running while runner A owns the lease")
+	}
+
+	if err := engineA.StopWorkflow("lease-handoff"); err != nil {
+		t.Fatalf("runner A stop: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		status, _ := engineB.GetWorkflowStatus("lease-handoff")
+		if status == "running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("runner B did not resume after lease release; status=%s", status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := engineB.LeaseRunner("lease-handoff"); got != "runner-b" {
+		t.Fatalf("lease holder after handoff = %q, want runner-b", got)
 	}
 }
 

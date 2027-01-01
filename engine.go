@@ -91,6 +91,10 @@ type WorkflowEngine struct {
 	// StopWorkflow. They are held only for that short critical section,
 	// unlike deployLocks, so a stop can still interrupt a slow activation.
 	lifecycleLocks map[string]*sync.Mutex
+	// resumeRetries dedupes background retry loops for deployed workflows
+	// whose boot-time resume was rejected because another runner held the lease.
+	resumeRetries   map[string]bool
+	resumeRetriesMu sync.Mutex
 	// leaseRechecks marks workflows whose renewal was skipped because their
 	// lifecycle lock was contended. A failed claim consumes the mark and
 	// immediately rechecks the still-current run instead of waiting for the
@@ -684,12 +688,7 @@ func (e *WorkflowEngine) stopWorkflow(workflowID string, expectedGeneration int6
 		cancel() // abort in-flight traversals before releasing the lock
 		delete(e.running, workflowID)
 	}
-	// Release the DB lease so another runner may take over
-	// immediately (graceful stop). No-op when leases are disabled or
-	// we don't own it.
-	e.releaseLease(workflowID)
 	e.runMu.Unlock()
-	lifecycleMu.Unlock()
 	// Drop the workflow's parked journal inputs — a stop discards any
 	// incomplete join lineage.
 	e.travelParkedMu.Lock()
@@ -699,19 +698,33 @@ func (e *WorkflowEngine) stopWorkflow(workflowID string, expectedGeneration int6
 	pauseMu.Unlock()
 	e.stopRunTimerWorker(workflowID)
 
-	// Notify the run-lifecycle observer (e.g. the dashboard hub) so
-	// observer-held run state is dropped alongside the engine's.
-	if e.deployObserver != nil {
-		e.deployObserver.WorkflowStopped(workflowID)
-	}
-
 	if !exists {
+		e.releaseLease(workflowID)
+		lifecycleMu.Unlock()
+		// Notify the observer after releasing lifecycle locks: observers are
+		// host code and may query or mutate engine lifecycle state.
+		if e.deployObserver != nil {
+			e.deployObserver.WorkflowStopped(workflowID)
+		}
 		return false, errors.New("workflow not running")
 	}
 
-	// Shut down long-lived node resources (e.g. trigger listeners)
+	// Keep the lease owned and renewed until listeners finish draining.
+	// Releasing it before Stop returns lets a same-host replacement bind
+	// (or fail to bind) while the outgoing sockets are still open. Holding
+	// lifecycleMu through the final release also means a same-runner redeploy
+	// cannot claim a new lease and then lose it to this teardown.
+	stopRenewingLease := e.startLeaseTeardownRenewal(workflowID)
 	for _, s := range stoppers {
 		_ = s.Stop()
+	}
+	stopRenewingLease()
+	e.releaseLease(workflowID)
+	lifecycleMu.Unlock()
+	// Notify the observer after releasing lifecycle locks: observers are
+	// host code and may query or mutate engine lifecycle state.
+	if e.deployObserver != nil {
+		e.deployObserver.WorkflowStopped(workflowID)
 	}
 	return true, nil
 }

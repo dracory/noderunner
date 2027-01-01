@@ -2,6 +2,7 @@ package noderunner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -32,7 +33,84 @@ func (e *WorkflowEngine) ResumeDeployed(ctx context.Context, store nodestore.Sto
 		}
 		if _, err := e.DeployWorkflow(ctx, wf, nodestore.NewMessage().SetTimestamp(time.Now())); err != nil {
 			errs = append(errs, fmt.Errorf("resume workflow %q: %w", wf.GetID(), err))
+			if errors.Is(err, ErrWorkflowLeaseHeld) {
+				e.startLeaseContentionRetry(ctx, store, wf.GetID())
+			}
 		}
 	}
 	return errs
+}
+
+// workflowRecoveryState reports whether a run is already registered locally
+// or another deployment is between registration and activation. The deploy
+// lock is held while inspecting registration so a paused operator deploy
+// cannot be superseded by a stale boot-reconciliation retry merely because
+// its public status is "paused" rather than "running".
+func (e *WorkflowEngine) workflowRecoveryState(workflowID string) (registered bool, starting bool) {
+	deployMu := e.deployLock(workflowID)
+	if !deployMu.TryLock() {
+		return false, true
+	}
+	defer deployMu.Unlock()
+
+	lifecycleMu := e.lifecycleLock(workflowID)
+	lifecycleMu.Lock()
+	e.runMu.Lock()
+	_, registered = e.running[workflowID]
+	e.runMu.Unlock()
+	lifecycleMu.Unlock()
+	return registered, false
+}
+
+// startLeaseContentionRetry keeps one replacement-runner retry loop per
+// workflow. A replacement runner can start while the previous runner still
+// owns the lease; once that owner stops or its lease expires, the retry
+// claims and activates the persisted deployed workflow instead of leaving
+// it offline until another process restart.
+func (e *WorkflowEngine) startLeaseContentionRetry(ctx context.Context, store nodestore.StoreInterface, workflowID string) {
+	e.resumeRetriesMu.Lock()
+	if e.resumeRetries == nil {
+		e.resumeRetries = map[string]bool{}
+	}
+	if e.resumeRetries[workflowID] {
+		e.resumeRetriesMu.Unlock()
+		return
+	}
+	e.resumeRetries[workflowID] = true
+	e.resumeRetriesMu.Unlock()
+
+	go func() {
+		defer func() {
+			e.resumeRetriesMu.Lock()
+			delete(e.resumeRetries, workflowID)
+			e.resumeRetriesMu.Unlock()
+		}()
+
+		ticker := time.NewTicker(e.heartbeatInterval())
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+
+			workflow, err := store.WorkflowFindByID(ctx, workflowID)
+			if err != nil || workflow == nil || !workflow.GetDeployed() {
+				return
+			}
+			registered, starting := e.workflowRecoveryState(workflowID)
+			if registered {
+				return
+			}
+			if starting {
+				continue
+			}
+			if _, err := e.DeployWorkflow(ctx, workflow, nodestore.NewMessage().SetTimestamp(time.Now())); err == nil {
+				return
+			} else if !errors.Is(err, ErrWorkflowLeaseHeld) {
+				return
+			}
+		}
+	}()
 }

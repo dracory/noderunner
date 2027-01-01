@@ -1,8 +1,10 @@
 package noderunner
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -38,6 +40,12 @@ type LeaseStore interface {
 	// ListRunners returns all known runners.
 	ListRunners() ([]Runner, error)
 }
+
+// ErrWorkflowLeaseHeld marks a deployment rejected because another
+// live runner owns the workflow lease. It is wrapped in the returned
+// error so resume reconciliation can distinguish contention from a
+// permanent activation failure.
+var ErrWorkflowLeaseHeld = errors.New("workflow lease held by another runner")
 
 // Default lease timing: heartbeat every 5s, leases live for 15s —
 // a dead runner's leases are claimable after ~3 missed heartbeats.
@@ -87,7 +95,7 @@ func (e *WorkflowEngine) claimLease(workflowID string) error {
 		return fmt.Errorf("failed to claim workflow lease: %w", err)
 	}
 	if !held {
-		return fmt.Errorf("workflow is leased to runner %s", holder)
+		return fmt.Errorf("workflow is leased to runner %s: %w", holder, ErrWorkflowLeaseHeld)
 	}
 	return nil
 }
@@ -98,6 +106,49 @@ func (e *WorkflowEngine) releaseLease(workflowID string) {
 		return
 	}
 	_ = e.LeaseStore.ReleaseLease(workflowID, e.runnerID())
+}
+
+// startLeaseTeardownRenewal keeps the outgoing lease valid while slow
+// listener teardown runs. The caller already holds the workflow lifecycle
+// lock, so these renewals cannot race another local claim; they only stop
+// a replacement runner from treating the lease as expired while sockets
+// are still draining. The returned function waits for any in-flight renew
+// before returning so a final release cannot be followed by a stray renewal.
+func (e *WorkflowEngine) startLeaseTeardownRenewal(workflowID string) func() {
+	if e.LeaseStore == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		interval := e.heartbeatInterval()
+		if halfTTL := e.leaseTTL() / 2; interval > halfTTL {
+			interval = halfTTL
+		}
+		if interval <= 0 {
+			interval = time.Second
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		renew := func() {
+			_, _ = e.LeaseStore.RenewLease(workflowID, e.runnerID(), e.leaseTTL())
+		}
+		renew()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				renew()
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		wg.Wait()
+	}
 }
 
 // LeaseRunner returns the runner ID currently holding the workflow's
