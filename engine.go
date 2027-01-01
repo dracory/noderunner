@@ -546,7 +546,7 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 			e.releaseLease(workflow.GetID())
 			lifecycleMu.Unlock()
 			deployMu.Unlock()
-			return "", 0, nil, fmt.Errorf("%w: %v", errWorkflowDeploymentValidation, err)
+			return "", 0, nil, fmt.Errorf("%w: %w", errWorkflowDeploymentValidation, err)
 		}
 		if !valid {
 			e.releaseLease(workflow.GetID())
@@ -560,7 +560,7 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 				e.releaseLease(workflow.GetID())
 				lifecycleMu.Unlock()
 				deployMu.Unlock()
-				return "", 0, nil, fmt.Errorf("%w: %v", errWorkflowLeaseRenewal, err)
+				return "", 0, nil, fmt.Errorf("%w: %w", errWorkflowLeaseRenewal, err)
 			}
 			if !owned {
 				e.releaseLease(workflow.GetID())

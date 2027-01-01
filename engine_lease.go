@@ -92,7 +92,7 @@ func (e *WorkflowEngine) claimLease(workflowID string) error {
 	}
 	held, holder, err := e.LeaseStore.ClaimLease(workflowID, e.runnerID(), e.leaseTTL())
 	if err != nil {
-		return fmt.Errorf("%w: %v", errWorkflowLeaseClaim, err)
+		return fmt.Errorf("%w: %w", errWorkflowLeaseClaim, err)
 	}
 	if !held {
 		return fmt.Errorf("workflow is leased to runner %s: %w", holder, ErrWorkflowLeaseHeld)
