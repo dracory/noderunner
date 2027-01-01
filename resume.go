@@ -41,6 +41,27 @@ func (e *WorkflowEngine) ResumeDeployed(ctx context.Context, store nodestore.Sto
 	return errs
 }
 
+// workflowRecoveryState reports whether a run is already registered locally
+// or another deployment is between registration and activation. The deploy
+// lock is held while inspecting registration so a paused operator deploy
+// cannot be superseded by a stale boot-reconciliation retry merely because
+// its public status is "paused" rather than "running".
+func (e *WorkflowEngine) workflowRecoveryState(workflowID string) (registered bool, starting bool) {
+	deployMu := e.deployLock(workflowID)
+	if !deployMu.TryLock() {
+		return false, true
+	}
+	defer deployMu.Unlock()
+
+	lifecycleMu := e.lifecycleLock(workflowID)
+	lifecycleMu.Lock()
+	e.runMu.Lock()
+	_, registered = e.running[workflowID]
+	e.runMu.Unlock()
+	lifecycleMu.Unlock()
+	return registered, false
+}
+
 // startLeaseContentionRetry keeps one replacement-runner retry loop per
 // workflow. A replacement runner can start while the previous runner still
 // owns the lease; once that owner stops or its lease expires, the retry
@@ -78,8 +99,12 @@ func (e *WorkflowEngine) startLeaseContentionRetry(ctx context.Context, store no
 			if err != nil || workflow == nil || !workflow.GetDeployed() {
 				return
 			}
-			if status, statusErr := e.GetWorkflowStatus(workflowID); statusErr == nil && status == "running" {
+			registered, starting := e.workflowRecoveryState(workflowID)
+			if registered {
 				return
+			}
+			if starting {
+				continue
 			}
 			if _, err := e.DeployWorkflow(ctx, workflow, nodestore.NewMessage().SetTimestamp(time.Now())); err == nil {
 				return
