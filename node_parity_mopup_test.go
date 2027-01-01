@@ -295,6 +295,7 @@ func TestWatchDetectsChanges(t *testing.T) {
 		Edges: []Edge{{ID: "e1", Source: "w", Target: "lg"}},
 	}
 	engine := NewEngine()
+	engine.FileRoot = dir
 	if _, err := engine.ExecuteWorkflow(context.Background(), workflow, nil); err != nil {
 		t.Fatalf("deploy failed: %v", err)
 	}
@@ -339,6 +340,7 @@ func TestTailNewLines(t *testing.T) {
 		Edges: []Edge{{ID: "e1", Source: "tl", Target: "lg"}},
 	}
 	engine := NewEngine()
+	engine.FileRoot = dir
 	if _, err := engine.ExecuteWorkflow(context.Background(), workflow, nil); err != nil {
 		t.Fatalf("deploy failed: %v", err)
 	}

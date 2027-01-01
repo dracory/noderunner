@@ -24,6 +24,7 @@ func run() error {
 
 	workflow := fileWriteReadWorkflow(path)
 	engine := noderunner.NewWorkflowEngine()
+	engine.FileRoot = filepath.Dir(path)
 	if _, err := engine.DeployWorkflow(context.Background(), workflow, nil); err != nil {
 		return fmt.Errorf("deploy workflow: %w", err)
 	}

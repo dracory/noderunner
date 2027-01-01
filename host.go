@@ -21,9 +21,24 @@ import (
 // ResolvedContextStore, LoadTLSConfig).
 
 // FileRootPath implements nodebase.NodeHost: the root directory file
-// nodes are restricted to (empty = unrestricted).
+// nodes are restricted to when filesystem access is confined.
 func (e *WorkflowEngine) FileRootPath() string {
 	return e.FileRoot
+}
+
+// FileAccessMode implements nodebase's optional filesystem-policy seam.
+// The zero-value engine fails closed; a configured FileRoot without an
+// explicit mode means confined access, and unrestricted access requires the
+// explicit FileAccessUnrestricted opt-in.
+func (e *WorkflowEngine) FileAccessMode() nodebase.FileAccessMode {
+	switch e.FileAccess {
+	case nodebase.FileAccessConfined, nodebase.FileAccessUnrestricted:
+		return e.FileAccess
+	}
+	if e.FileRoot != "" {
+		return nodebase.FileAccessConfined
+	}
+	return nodebase.FileAccessDisabled
 }
 
 // ExecAllowed implements nodebase.NodeHost: whether the exec node may

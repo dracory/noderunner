@@ -52,6 +52,8 @@ github.com/dracory/nodebase v0.34.0 h1:fXPCc1G/RWsbmQge3MSj8+hwIqGPZ4CktXGUh1JKQ
 github.com/dracory/nodebase v0.34.0/go.mod h1:5JpxV15jKXQGMh0tToy/J11IxwyoOuaZGXgO7/RoIgs=
 github.com/dracory/nodebase v0.37.0 h1:pz77NAEGdEbDZUFVO/HdlB4V5PCAG+ksV+JsAxksH4g=
 github.com/dracory/nodebase v0.37.0/go.mod h1:VA37VKxs/O9dkbVVhlhJDZwxoPihKQg+x9vns8a5owg=
+github.com/dracory/nodebase v0.37.1-0.20270101210901-65733d70ea68 h1:+UbCwaCeu5IynxaNnBSkkUH3uW2h6K00GPReoivTheQ=
+github.com/dracory/nodebase v0.37.1-0.20270101210901-65733d70ea68/go.mod h1:VA37VKxs/O9dkbVVhlhJDZwxoPihKQg+x9vns8a5owg=
 github.com/dracory/nodestore v0.37.0 h1:tEhRQJHpdaK81MgL/aLYNbzrfSUADUl/MNvwsP0qnuU=
 github.com/dracory/nodestore v0.37.0/go.mod h1:2zqLxpeTHZZsrQJgdQ6NF25JyfQppFTPJhbDCUIxrQ0=
 github.com/dromara/carbon/v2 v2.7.3 h1:V4rvWPc8TDS6cJsDz5h2GxfVg6tM5w3JNZisNLrnnlc=

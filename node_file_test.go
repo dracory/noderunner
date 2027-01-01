@@ -165,10 +165,38 @@ func TestFileNodePathEscape(t *testing.T) {
 		}
 	}
 
-	// Without FileRoot the same path passes the sandbox check
+	// Without FileRoot the default policy is disabled, not unrestricted.
 	engine.FileRoot = ""
-	if _, err := nodebase.ResolveFilePath("", evil); err != nil {
-		t.Fatalf("unrestricted path rejected: %v", err)
+	for _, nodeType := range []string{"file", "fileIn"} {
+		exec := fileExecutor(t, engine, nodeType, map[string]interface{}{
+			"filename": evil,
+		})
+		_, err := exec.Execute(context.Background(), &Message{Payload: "x", Metadata: map[string]interface{}{}})
+		if err == nil || !strings.Contains(err.Error(), "filesystem access disabled") {
+			t.Fatalf("%s: expected disabled filesystem error, got %v", nodeType, err)
+		}
+	}
+
+	// The legacy unrestricted behavior remains available only as an
+	// explicit host opt-in.
+	engine.FileAccess = nodebase.FileAccessUnrestricted
+	if _, err := nodebase.ResolveFilePathForHost(engine, evil); err != nil {
+		t.Fatalf("explicit unrestricted path rejected: %v", err)
+	}
+}
+
+func TestFileAccessModeResolution(t *testing.T) {
+	engine := NewEngine()
+	if got := engine.FileAccessMode(); got != nodebase.FileAccessDisabled {
+		t.Fatalf("zero-value engine should disable filesystem access, got %s", got)
+	}
+	engine.FileRoot = t.TempDir()
+	if got := engine.FileAccessMode(); got != nodebase.FileAccessConfined {
+		t.Fatalf("configured FileRoot should infer confined access, got %s", got)
+	}
+	engine.FileAccess = nodebase.FileAccessUnrestricted
+	if got := engine.FileAccessMode(); got != nodebase.FileAccessUnrestricted {
+		t.Fatalf("explicit unrestricted opt-in should win, got %s", got)
 	}
 }
 

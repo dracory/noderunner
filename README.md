@@ -70,6 +70,10 @@ Dependency direction: `noderunner → nodebase → nodestore`.
 - Component/child-flow composition, context and credential persistence
 - Filesystem abstractions (local/ftp/sftp) and inbound HTTP routing
 
+## Filesystem access policy
+
+Local filesystem nodes fail closed by default. `FileRoot` confines them to a directory; `FileAccess = nodebase.FileAccessUnrestricted` is the explicit dangerous opt-in to legacy Node-RED-style unrestricted access.
+
 ## Rules
 
 - Executors never resolve engine state inside `Stop()` (deadlock —
