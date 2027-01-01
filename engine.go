@@ -125,6 +125,12 @@ type WorkflowEngine struct {
 	// Nil means no credentials are configured; wired in main from the
 	// same auth-file env var the consuming application's admin UI uses.
 	HTTPAuthenticator func(r *http.Request) (username string, ok bool)
+	// HTTPAuthChallengePolicy reports whether a failed node endpoint
+	// authentication may advertise HTTP Basic. Nil preserves the historical
+	// behavior of always emitting the challenge. Hosts that accept Basic only
+	// over TLS or a trusted proxy hop can return false for plaintext requests
+	// so clients are not prompted to send reusable credentials unencrypted.
+	HTTPAuthChallengePolicy func(r *http.Request) bool
 	// nodebase.HTTPRouter is the optional shared-listener seam (see
 	// http_router.go): when installed, httpTrigger/submitIn nodes
 	// configured with listener "main" mount their route on the host's

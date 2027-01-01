@@ -52,6 +52,15 @@ func (e *WorkflowEngine) HTTPAuthFunc() func(r *http.Request) (username string, 
 	return e.HTTPAuthenticator
 }
 
+// HTTPAuthChallengeAllowed implements nodebase's optional challenge-policy
+// seam. Nil policy preserves the historical always-challenge behavior.
+func (e *WorkflowEngine) HTTPAuthChallengeAllowed(r *http.Request) bool {
+	if e.HTTPAuthChallengePolicy == nil {
+		return true
+	}
+	return e.HTTPAuthChallengePolicy(r)
+}
+
 // ResolvedContextStore resolves the store backing function-node context: the
 // configured persistent store, or a lazily created process-local
 // in-memory store when none is wired (context then survives
