@@ -47,6 +47,30 @@ func resumeTestStore(t *testing.T) *nodestore.Store {
 	return store
 }
 
+type workflowFindGateStore struct {
+	nodestore.StoreInterface
+	mu      sync.Mutex
+	armed   bool
+	target  string
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *workflowFindGateStore) WorkflowFindByID(ctx context.Context, id string) (nodestore.WorkflowInterface, error) {
+	workflow, err := s.StoreInterface.WorkflowFindByID(ctx, id)
+	s.mu.Lock()
+	arm := !s.armed && id == s.target
+	if arm {
+		s.armed = true
+		close(s.started)
+	}
+	s.mu.Unlock()
+	if arm {
+		<-s.release
+	}
+	return workflow, err
+}
+
 // TestResumeDeployedRestartsDeployedWorkflows simulates a restart: a
 // workflow persisted with deployed=true (as the previous process left
 // it) must come back up when the host calls ResumeDeployed on mount;
@@ -426,6 +450,74 @@ func TestBootRetryLeavesPausedLocalRunAlone(t *testing.T) {
 	countMu.Unlock()
 	if activationsB != 1 {
 		t.Fatalf("runner B activations = %d, want 1", activationsB)
+	}
+}
+
+// TestBootRetryRevalidatesDeployedStateAfterLeaseClaim reproduces the
+// failover stop race: recovery reads the workflow while it is still marked
+// deployed, then the operator persists the stop and the old runner releases
+// the lease. The stale read must not be enough to activate the workflow.
+func TestBootRetryRevalidatesDeployedStateAfterLeaseClaim(t *testing.T) {
+	ctx := context.Background()
+	store := resumeTestStore(t)
+	leases := newFakeLeaseStore()
+	workflowID := "lease-retry-stale-stop"
+
+	workflow := nodestore.NewWorkflow("stale stop").
+		SetID(workflowID).
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal(err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+
+	gated := &workflowFindGateStore{
+		StoreInterface: store,
+		target:         workflowID,
+		started:        make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseHeartbeatInterval = 20 * time.Millisecond
+	errs := engineB.ResumeDeployed(ctx, gated)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+
+	select {
+	case <-gated.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lease-contention retry did not read the workflow")
+	}
+
+	stored, err := store.WorkflowFindByID(ctx, workflowID)
+	if err != nil || stored == nil {
+		t.Fatalf("load stored workflow: %v", err)
+	}
+	stored.SetDeployed(false)
+	if err := store.WorkflowUpdate(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := engineA.StopWorkflow(workflowID); err != nil {
+		t.Fatal(err)
+	}
+	close(gated.release)
+
+	time.Sleep(10 * engineB.LeaseHeartbeatInterval)
+	if status, _ := engineB.GetWorkflowStatus(workflowID); status == "running" {
+		t.Fatal("stale recovery read activated the workflow after it was stopped")
+	}
+	if holder := engineB.LeaseRunner(workflowID); holder != "" {
+		t.Fatalf("aborted recovery left lease held by %q", holder)
 	}
 }
 

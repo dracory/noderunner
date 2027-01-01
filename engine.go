@@ -369,7 +369,7 @@ var deployTimeout = 30 * time.Second
 // ExecuteWorkflow starts a workflow; activation runs in the background.
 // Use DeployWorkflow when the caller needs the activation outcome.
 func (e *WorkflowEngine) ExecuteWorkflow(ctx context.Context, workflow nodestore.WorkflowInterface, input nodestore.MessageInterface) (string, error) {
-	id, _, _, err := e.startRun(ctx, workflow, input, DeployFull)
+	id, _, _, err := e.startRun(ctx, workflow, input, DeployFull, nil)
 	return id, err
 }
 
@@ -395,7 +395,14 @@ func (e *WorkflowEngine) DeployWorkflowPartial(ctx context.Context, workflow nod
 
 // deployWorkflow implements DeployWorkflow for the chosen mode.
 func (e *WorkflowEngine) deployWorkflow(ctx context.Context, workflow nodestore.WorkflowInterface, input nodestore.MessageInterface, mode DeployMode) (string, error) {
-	id, gen, activated, err := e.startRun(ctx, workflow, input, mode)
+	return e.deployWorkflowWithValidation(ctx, workflow, input, mode, nil)
+}
+
+// deployWorkflowWithValidation implements DeployWorkflow with an optional
+// post-lease validation hook. The hook is used only by storage-backed recovery;
+// explicit operator deployments do not re-read a stale deployed flag.
+func (e *WorkflowEngine) deployWorkflowWithValidation(ctx context.Context, workflow nodestore.WorkflowInterface, input nodestore.MessageInterface, mode DeployMode, validateDeployment func(context.Context, string) (bool, error)) (string, error) {
+	id, gen, activated, err := e.startRun(ctx, workflow, input, mode, validateDeployment)
 	if err != nil {
 		return "", err
 	}
@@ -467,7 +474,7 @@ func (e *WorkflowEngine) pauseLock(workflowID string) *sync.Mutex {
 // expanded graph is diffed against the stored one: unchanged stoppers
 // stay live, only dirty node IDs are activated, and per-node state and
 // statuses survive for untouched nodebase.
-func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.WorkflowInterface, input nodestore.MessageInterface, mode DeployMode) (string, int64, <-chan error, error) {
+func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.WorkflowInterface, input nodestore.MessageInterface, mode DeployMode, validateDeployment func(context.Context, string) (bool, error)) (string, int64, <-chan error, error) {
 	if workflow == nil {
 		return "", 0, nil, errors.New("cannot run a nil workflow")
 	}
@@ -523,6 +530,21 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 		return "", 0, nil, err
 	}
 	e.clearLeaseRecheck(workflow.GetID())
+	if validateDeployment != nil {
+		valid, err := validateDeployment(ctx, workflow.GetID())
+		if err != nil {
+			e.releaseLease(workflow.GetID())
+			lifecycleMu.Unlock()
+			deployMu.Unlock()
+			return "", 0, nil, fmt.Errorf("validate workflow deployment: %w", err)
+		}
+		if !valid {
+			e.releaseLease(workflow.GetID())
+			lifecycleMu.Unlock()
+			deployMu.Unlock()
+			return "", 0, nil, errWorkflowNoLongerDeployed
+		}
+	}
 	e.startLeaseHeartbeat()
 
 	// nodestore.Store the cancel function for this workflow and reset its
