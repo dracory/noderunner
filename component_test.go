@@ -317,6 +317,56 @@ func TestNodeREDImportRuns(t *testing.T) {
 	}
 }
 
+// TestExpandComponentsRemapsInnerMySQLConfigRef verifies configuration
+// nodes stored inside a component remain connected after expansion: the
+// copied mysql node must reference the copied namespaced MySQLdatabase
+// node, not the template's unprefixed id.
+func TestExpandComponentsRemapsInnerMySQLConfigRef(t *testing.T) {
+	workflow := nodestore.NewWorkflow("Component MySQL Refs").SetID("test-component-mysql-refs").SetNodes([]nodestore.NodeInterface{
+		componentDefNode(
+			"defMySQL", "Query",
+			nil, nil, nil,
+			[]interface{}{
+				map[string]interface{}{
+					"id":   "cfg",
+					"type": "MySQLdatabase",
+					"data": map[string]interface{}{"host": "db.example.com"},
+				},
+				map[string]interface{}{
+					"id":   "query",
+					"type": "mysql",
+					"data": map[string]interface{}{"mydb": "cfg"},
+				},
+			},
+			nil,
+		),
+		nodestore.NewNode("inst", "component:defMySQL").SetData(map[string]interface{}{}),
+	})
+
+	if err := ExpandComponents(workflow, false); err != nil {
+		t.Fatalf("ExpandComponents: %v", err)
+	}
+	query, ok := findNodeByID(workflow, "inst/query")
+	if !ok {
+		t.Fatalf("expanded query node missing; nodes=%+v", workflow.GetNodes())
+	}
+	if got := query.GetData()["mydb"]; got != "inst/cfg" {
+		t.Fatalf("mydb = %#v, want namespaced inst/cfg", got)
+	}
+	if _, ok := findNodeByID(workflow, "inst/cfg"); !ok {
+		t.Fatal("expanded MySQLdatabase config node missing")
+	}
+}
+
+func findNodeByID(workflow nodestore.WorkflowInterface, id string) (nodestore.NodeInterface, bool) {
+	for _, node := range workflow.GetNodes() {
+		if node.GetID() == id {
+			return node, true
+		}
+	}
+	return nil, false
+}
+
 // TestComponentRecursiveRejected documents the v1 boundary: a component
 // that contains an instance of itself fails deploy with a clear error
 // instead of expanding forever. Non-recursive nesting works.
