@@ -16,6 +16,7 @@ type fakeLeaseStore struct {
 	runners  map[string]Runner
 	renewErr error
 	renewOK  map[string]bool // force renew results per workflow (optional)
+	onRenew  func(workflowID, runnerID string)
 }
 
 func newFakeLeaseStore() *fakeLeaseStore {
@@ -38,23 +39,31 @@ func (f *fakeLeaseStore) ClaimLease(workflowID, runnerID string, ttl time.Durati
 }
 
 func (f *fakeLeaseStore) RenewLease(workflowID, runnerID string, ttl time.Duration) (bool, error) {
+	renewed, _, err := f.RenewLeaseWithValidity(workflowID, runnerID, ttl)
+	return renewed, err
+}
+
+func (f *fakeLeaseStore) RenewLeaseWithValidity(workflowID, runnerID string, ttl time.Duration) (bool, time.Duration, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.onRenew != nil {
+		f.onRenew(workflowID, runnerID)
+	}
 	if f.renewErr != nil {
-		return false, f.renewErr
+		return false, 0, f.renewErr
 	}
 	if f.renewOK != nil {
 		if v, ok := f.renewOK[workflowID]; ok {
-			return v, nil
+			return v, 0, nil
 		}
 	}
 	l, ok := f.leases[workflowID]
 	if !ok || l.RunnerID != runnerID {
-		return false, nil
+		return false, 0, nil
 	}
 	l.ExpiresAt = time.Now().Add(ttl)
 	f.leases[workflowID] = l
-	return true, nil
+	return true, time.Until(l.ExpiresAt), nil
 }
 
 func (f *fakeLeaseStore) ReleaseLease(workflowID, runnerID string) error {

@@ -555,7 +555,7 @@ func (e *WorkflowEngine) startRun(ctx context.Context, workflow nodestore.Workfl
 			return "", 0, nil, errWorkflowNoLongerDeployed
 		}
 		if e.LeaseStore != nil {
-			owned, err := e.LeaseStore.RenewLease(workflow.GetID(), e.runnerID(), e.leaseTTL())
+			owned, err := e.renewLeaseForActivation(workflow.GetID())
 			if err != nil {
 				e.releaseLease(workflow.GetID())
 				lifecycleMu.Unlock()

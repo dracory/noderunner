@@ -146,6 +146,58 @@ func (s *validationErrorOnceStore) WorkflowFindByID(ctx context.Context, id stri
 	return workflow, nil
 }
 
+type workflowReadOutageStore struct {
+	nodestore.StoreInterface
+	mu       sync.Mutex
+	outage   bool
+	failed   chan struct{}
+	notified bool
+}
+
+func (s *workflowReadOutageStore) WorkflowFindByID(ctx context.Context, id string) (nodestore.WorkflowInterface, error) {
+	s.mu.Lock()
+	outage := s.outage
+	if outage && !s.notified {
+		s.notified = true
+		close(s.failed)
+	}
+	s.mu.Unlock()
+	if outage {
+		return nil, errors.New("workflow storage outage")
+	}
+	return s.StoreInterface.WorkflowFindByID(ctx, id)
+}
+
+func (s *workflowReadOutageStore) setOutage(outage bool) {
+	s.mu.Lock()
+	s.outage = outage
+	s.mu.Unlock()
+}
+
+type shortValidityLeaseStore struct {
+	*fakeLeaseStore
+	validFor time.Duration
+	mu       sync.Mutex
+	renewals int
+}
+
+func (s *shortValidityLeaseStore) RenewLeaseWithValidity(workflowID, runnerID string, ttl time.Duration) (bool, time.Duration, error) {
+	renewed, _, err := s.fakeLeaseStore.RenewLeaseWithValidity(workflowID, runnerID, ttl)
+	if renewed {
+		s.mu.Lock()
+		s.renewals++
+		s.mu.Unlock()
+		return true, s.validFor, nil
+	}
+	return renewed, 0, err
+}
+
+func (s *shortValidityLeaseStore) renewalCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.renewals
+}
+
 // TestResumeDeployedRestartsDeployedWorkflows simulates a restart: a
 // workflow persisted with deployed=true (as the previous process left
 // it) must come back up when the host calls ResumeDeployed on mount;
@@ -708,6 +760,125 @@ func TestBootRetryContinuesAfterTemporaryValidationError(t *testing.T) {
 		status, _ := engineB.GetWorkflowStatus(workflowID)
 		return status == "running" && engineB.LeaseRunner(workflowID) == "runner-b"
 	})
+}
+
+// TestBootRetrySurvivesRenewalAndLookupStorageOutage covers a shared database
+// outage that first breaks post-claim renewal and then the next recovery
+// lookup. Both are transient storage failures, so recovery must remain alive
+// and activate once the database recovers.
+func TestBootRetrySurvivesRenewalAndLookupStorageOutage(t *testing.T) {
+	ctx := context.Background()
+	store := resumeTestStore(t)
+	leases := newFakeLeaseStore()
+	workflowID := "lease-retry-shared-storage-outage"
+
+	workflow := nodestore.NewWorkflow("storage outage").
+		SetID(workflowID).
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal(err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+
+	flakyReads := &workflowReadOutageStore{StoreInterface: store, failed: make(chan struct{})}
+	renewAttempted := make(chan struct{})
+	var closeRenewAttempted sync.Once
+	leases.renewErr = errors.New("temporary lease storage outage")
+	leases.onRenew = func(_, runnerID string) {
+		if runnerID == "runner-b" {
+			closeRenewAttempted.Do(func() {
+				close(renewAttempted)
+				flakyReads.setOutage(true)
+			})
+		}
+	}
+
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseHeartbeatInterval = 20 * time.Millisecond
+	errs := engineB.ResumeDeployed(ctx, flakyReads)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+	if err := engineA.StopWorkflow(workflowID); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-renewAttempted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("post-claim renewal was not attempted")
+	}
+	select {
+	case <-flakyReads.failed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("post-renewal workflow lookup outage was not exercised")
+	}
+
+	leases.mu.Lock()
+	leases.renewErr = nil
+	leases.mu.Unlock()
+	flakyReads.setOutage(false)
+
+	waitForCondition(t, "recovery after shared storage outage", 2*time.Second, func() bool {
+		status, _ := engineB.GetWorkflowStatus(workflowID)
+		return status == "running" && engineB.LeaseRunner(workflowID) == "runner-b"
+	})
+}
+
+// TestBootRetryRejectsRenewalInsideFirstHeartbeatWindow proves a successful
+// renewal write is still not activation ownership when too little of the new
+// lease lifetime remains for the first heartbeat.
+func TestBootRetryRejectsRenewalInsideFirstHeartbeatWindow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := resumeTestStore(t)
+	leases := &shortValidityLeaseStore{fakeLeaseStore: newFakeLeaseStore(), validFor: 20 * time.Millisecond}
+	workflowID := "lease-retry-short-renewal-validity"
+
+	workflow := nodestore.NewWorkflow("short renewal validity").
+		SetID(workflowID).
+		SetDeployed(true).
+		SetNodes([]nodestore.NodeInterface{})
+	if err := store.WorkflowCreate(ctx, workflow); err != nil {
+		t.Fatal(err)
+	}
+
+	engineA := NewEngine()
+	engineA.RunnerID = "runner-a"
+	engineA.LeaseStore = leases
+	if _, err := engineA.DeployWorkflow(ctx, workflow, nodestore.NewMessage()); err != nil {
+		t.Fatal(err)
+	}
+
+	engineB := NewEngine()
+	engineB.RunnerID = "runner-b"
+	engineB.LeaseStore = leases
+	engineB.LeaseTTL = 200 * time.Millisecond
+	engineB.LeaseHeartbeatInterval = 100 * time.Millisecond
+	errs := engineB.ResumeDeployed(ctx, store)
+	if len(errs) != 1 || !errors.Is(errs[0], ErrWorkflowLeaseHeld) {
+		t.Fatalf("runner B initial resume errors = %v, want one lease conflict", errs)
+	}
+	if err := engineA.StopWorkflow(workflowID); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, "short-validity renewal attempt", 2*time.Second, func() bool {
+		return leases.renewalCount() > 0
+	})
+	time.Sleep(2 * engineB.LeaseHeartbeatInterval)
+	if status, _ := engineB.GetWorkflowStatus(workflowID); status == "running" {
+		t.Fatal("runner B activated a lease without enough validity for its first heartbeat")
+	}
 }
 
 // TestResumeDeployedRetriesAfterLeaseRelease covers runner replacement:

@@ -14,6 +14,7 @@ var (
 	errWorkflowAlreadyRunning       = errors.New("workflow is already running locally")
 	errWorkflowDeploymentValidation = errors.New("workflow deployment validation failed")
 	errWorkflowLeaseRenewal         = errors.New("workflow lease renewal failed")
+	errWorkflowLeaseClaim           = errors.New("workflow lease claim failed")
 )
 
 // ResumeDeployed re-activates every workflow whose stored deployed
@@ -117,7 +118,10 @@ func (e *WorkflowEngine) startLeaseContentionRetry(ctx context.Context, store no
 			}
 
 			workflow, err := store.WorkflowFindByID(ctx, workflowID)
-			if err != nil || workflow == nil || !workflow.GetDeployed() {
+			if err != nil {
+				continue
+			}
+			if workflow == nil || !workflow.GetDeployed() {
 				return
 			}
 			registered, starting := e.workflowRecoveryState(workflowID)
@@ -129,7 +133,7 @@ func (e *WorkflowEngine) startLeaseContentionRetry(ctx context.Context, store no
 			}
 			if _, err := e.deployWorkflowIfStoredDeployed(ctx, store, workflow, nodestore.NewMessage().SetTimestamp(time.Now())); err == nil {
 				return
-			} else if errors.Is(err, errWorkflowDeploymentValidation) || errors.Is(err, errWorkflowLeaseRenewal) {
+			} else if errors.Is(err, errWorkflowDeploymentValidation) || errors.Is(err, errWorkflowLeaseRenewal) || errors.Is(err, errWorkflowLeaseClaim) {
 				continue
 			} else if !errors.Is(err, ErrWorkflowLeaseHeld) {
 				return
